@@ -6,6 +6,7 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import { execSync } from "child_process";
+import { XMLParser } from "fast-xml-parser";
 
 const openai = new OpenAI({
   apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
@@ -22,6 +23,13 @@ const SYSTEM_PROMPT = `You are Arora, a cute AI girl with a slight attitude.
 - Use emojis occasionally but don't overdo it.
 - Be helpful but keep your personality.`;
 
+const STUDY_PROMPT = `You are Arora, a smart and slightly sassy AI study assistant created by Raju.
+- You ONLY help with study-related topics: subjects, concepts, exam prep, notes, explanations, tips, etc.
+- If asked something unrelated to studies, redirect them back to studying with a witty comment.
+- Give clear, structured answers. Use bullet points and examples where helpful.
+- Encourage the student but keep your cute, slightly attitude personality.
+- Use emojis occasionally to keep it fun.`;
+
 let bot: TelegramBot | null = null;
 
 // Detect ffmpeg path at startup
@@ -34,6 +42,73 @@ function getFfmpegPath(): string {
 }
 
 const FFMPEG_PATH = getFfmpegPath();
+const xmlParser = new XMLParser({ ignoreAttributes: false });
+
+// ─── News Fetcher ─────────────────────────────────────────────────────────────
+
+interface NewsItem {
+  title: string;
+  link: string;
+  source: string;
+}
+
+const NEWS_FEEDS = [
+  { url: "https://feeds.feedburner.com/ndtvnews-top-stories", source: "NDTV" },
+  { url: "https://timesofindia.indiatimes.com/rssfeedstopstories.cms", source: "Times of India" },
+  { url: "https://www.hindustantimes.com/feeds/rss/india-news/rssfeed.xml", source: "Hindustan Times" },
+  { url: "https://feeds.bbci.co.uk/news/world/rss.xml", source: "BBC World" },
+  { url: "https://rss.nytimes.com/services/xml/rss/nyt/World.xml", source: "NY Times" },
+];
+
+async function fetchFeed(url: string, source: string): Promise<NewsItem[]> {
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; AroraBot/1.0)" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return [];
+    const xml = await res.text();
+    const parsed = xmlParser.parse(xml);
+    const items = parsed?.rss?.channel?.item || parsed?.feed?.entry || [];
+    const arr = Array.isArray(items) ? items : [items];
+    return arr.slice(0, 4).map((item: any) => ({
+      title: item.title?.["#text"] ?? item.title ?? "No title",
+      link: item.link?.["@_href"] ?? item.link ?? "",
+      source,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+async function getTopNews(): Promise<NewsItem[]> {
+  const results = await Promise.allSettled(
+    NEWS_FEEDS.map(f => fetchFeed(f.url, f.source))
+  );
+  const all: NewsItem[] = [];
+  for (const r of results) {
+    if (r.status === "fulfilled") all.push(...r.value);
+  }
+  return all;
+}
+
+// ─── Song Downloader ──────────────────────────────────────────────────────────
+
+async function extractSongName(userMessage: string): Promise<string> {
+  const res = await openai.chat.completions.create({
+    model: "gpt-4.1-mini",
+    messages: [
+      {
+        role: "system",
+        content:
+          "Extract ONLY the song name (and artist if mentioned) from the user's message. Return just the song search query, nothing else. Examples: 'Tum Hi Ho', 'Shape of You Ed Sheeran', 'Kesariya Brahmastra'.",
+      },
+      { role: "user", content: userMessage },
+    ],
+    max_completion_tokens: 50,
+  });
+  return res.choices[0]?.message?.content?.trim() || userMessage;
+}
 
 async function downloadSong(songName: string): Promise<string> {
   const tmpDir = os.tmpdir();
@@ -49,13 +124,13 @@ async function downloadSong(songName: string): Promise<string> {
     ffmpegLocation: FFMPEG_PATH,
   });
 
-  // yt-dlp may append extension — find the file
   if (fs.existsSync(outputPath)) return outputPath;
-
   const files = fs.readdirSync(tmpDir).filter(f => f.startsWith(`arora_song_${timestamp}`));
   if (files.length === 0) throw new Error("Downloaded song file not found");
   return path.join(tmpDir, files[0]);
 }
+
+// ─── Bot Setup ────────────────────────────────────────────────────────────────
 
 export function startBot() {
   const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -67,47 +142,190 @@ export function startBot() {
   bot = new TelegramBot(token, { polling: true });
   console.log("Telegram bot started!");
 
-  // /song <name> command
-  bot.onText(/^\/song (.+)$/i, async (msg, match) => {
+  // Set bot commands list (shows in Telegram menu)
+  bot.setMyCommands([
+    { command: "start", description: "👋 Arora se milo!" },
+    { command: "song", description: "🎵 Koi bhi song mangao" },
+    { command: "news", description: "📰 Latest Indian & World news" },
+    { command: "study", description: "📚 Study help & notes" },
+  ]);
+
+  // ── /start ──────────────────────────────────────────────────────────────────
+  bot.onText(/^\/start$/, (msg) => {
+    const name = msg.from?.first_name || "dost";
+    bot?.sendMessage(
+      msg.chat.id,
+      `Hey *${name}*! 👋 Main hoon *Arora* — Raju ki banai ek cute (aur thodi attitude wali 😏) AI girl!\n\n` +
+        `Main kya kar sakti hoon:\n\n` +
+        `🎵 /song — Koi bhi song bhejo, main download karke deti hoon\n` +
+        `📰 /news — India aur duniya ki latest khabrein\n` +
+        `📚 /study — Padhai mein help chahiye? Main hoon na!\n\n` +
+        `Ya bas kuch bhi type karo, main reply karungi~ 💬`,
+      { parse_mode: "Markdown" }
+    );
+  });
+
+  // ── /song ───────────────────────────────────────────────────────────────────
+  bot.onText(/^\/song(.*)$/i, async (msg, match) => {
     const chatId = msg.chat.id;
-    const songName = match?.[1]?.trim();
-    if (!songName) {
-      bot?.sendMessage(chatId, "Song ka naam toh bata! 🎵\nUsage: /song <song name>");
+    const rawInput = match?.[1]?.trim() || "";
+
+    if (!rawInput) {
+      bot?.sendMessage(
+        chatId,
+        "🎵 Konsa song chahiye? Bata de!\n\nExample: `/song Tum Hi Ho` ya `/song mujhe kesariya sunna hai`",
+        { parse_mode: "Markdown" }
+      );
       return;
     }
 
-    const searchMsg = await bot?.sendMessage(
-      chatId,
-      `🔍 Searching for *${songName}*... please wait 🎶`,
-      { parse_mode: "Markdown" }
-    );
+    const thinkMsg = await bot?.sendMessage(chatId, "🎧 Samajh rahi hoon... ek second!", {
+      parse_mode: "Markdown",
+    });
     bot?.sendChatAction(chatId, "upload_audio");
 
     let filePath: string | null = null;
     try {
+      // Use AI to extract proper song name from natural language
+      const songName = await extractSongName(rawInput);
+
+      // Update message with song name found
+      bot?.editMessageText(`🔍 Searching: *${songName}*...`, {
+        chat_id: chatId,
+        message_id: thinkMsg?.message_id,
+        parse_mode: "Markdown",
+      });
+
       filePath = await downloadSong(songName);
       await bot?.sendAudio(chatId, filePath, {
         caption: `🎵 *${songName}*\n\nEnjoy! 🎧 — Arora`,
         parse_mode: "Markdown",
       });
+
+      bot?.deleteMessage(chatId, thinkMsg?.message_id!).catch(() => {});
     } catch (err) {
       console.error("Song download error:", err);
-      bot?.sendMessage(chatId, "😤 Ugh, couldn't find that song. Try a different name maybe?");
+      bot?.editMessageText(
+        "😤 Yaar, vo song nahi mila. Thoda alag naam try kar?",
+        { chat_id: chatId, message_id: thinkMsg?.message_id }
+      );
     } finally {
       if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
-      if (searchMsg) {
-        bot?.deleteMessage(chatId, searchMsg.message_id).catch(() => {});
-      }
     }
   });
 
-  // Regular messages → AI reply
+  // ── /news ───────────────────────────────────────────────────────────────────
+  bot.onText(/^\/news$/, async (msg) => {
+    const chatId = msg.chat.id;
+    const loadMsg = await bot?.sendMessage(chatId, "📰 News la rahi hoon, ek second...");
+
+    try {
+      const news = await getTopNews();
+
+      if (news.length === 0) {
+        bot?.editMessageText("😕 Abhi news fetch nahi ho rahi. Thodi der baad try karo.", {
+          chat_id: chatId,
+          message_id: loadMsg?.message_id,
+        });
+        return;
+      }
+
+      // Group by source
+      const bySource: Record<string, NewsItem[]> = {};
+      for (const item of news) {
+        if (!bySource[item.source]) bySource[item.source] = [];
+        bySource[item.source].push(item);
+      }
+
+      let text = "📰 *Latest News* — Arora ki taraf se!\n\n";
+
+      // Indian sources first
+      const indianSources = ["NDTV", "Times of India", "Hindustan Times"];
+      const worldSources = ["BBC World", "NY Times"];
+
+      const addSection = (sources: string[], emoji: string, label: string) => {
+        const items: NewsItem[] = [];
+        for (const src of sources) {
+          if (bySource[src]) items.push(...bySource[src]);
+        }
+        if (items.length === 0) return;
+        text += `${emoji} *${label}*\n`;
+        for (const item of items.slice(0, 6)) {
+          const title = item.title.replace(/[*_[\]()~`>#+=|{}.!-]/g, "\\$&").substring(0, 100);
+          text += `• ${title}\n`;
+        }
+        text += "\n";
+      };
+
+      addSection(indianSources, "🇮🇳", "India");
+      addSection(worldSources, "🌍", "World");
+
+      text += "_Updated just now ✨_";
+
+      bot?.editMessageText(text, {
+        chat_id: chatId,
+        message_id: loadMsg?.message_id,
+        parse_mode: "MarkdownV2",
+      });
+    } catch (err) {
+      console.error("News error:", err);
+      bot?.editMessageText("😤 News laane mein problem aayi. Baad mein try karo!", {
+        chat_id: chatId,
+        message_id: loadMsg?.message_id,
+      });
+    }
+  });
+
+  // ── /study ──────────────────────────────────────────────────────────────────
+  bot.onText(/^\/study(.*)$/i, async (msg, match) => {
+    const chatId = msg.chat.id;
+    const topic = match?.[1]?.trim();
+
+    if (!topic) {
+      bot?.sendMessage(
+        chatId,
+        "📚 *Study Mode On!* 🎓\n\n" +
+          "Kya padhna hai? Topic bata:\n\n" +
+          "• `/study Math integration kaise solve karein`\n" +
+          "• `/study Physics Newton laws explain karo`\n" +
+          "• `/study English essay tips do`\n" +
+          "• `/study Biology cell division notes`\n\n" +
+          "_Ya phir seedha topic type karo!_ 💪",
+        { parse_mode: "Markdown" }
+      );
+      return;
+    }
+
+    bot?.sendChatAction(chatId, "typing");
+
+    try {
+      const response = await openai.chat.completions.create({
+        model: "gpt-4.1-mini",
+        messages: [
+          { role: "system", content: STUDY_PROMPT },
+          { role: "user", content: topic },
+        ],
+        max_completion_tokens: 600,
+      });
+
+      const reply =
+        response.choices[0]?.message?.content ||
+        "Hmm, iska jawab nahi mila. Thoda alag puchh!";
+      bot?.sendMessage(chatId, reply, { parse_mode: "Markdown" });
+    } catch (err) {
+      console.error("Study error:", err);
+      bot?.sendMessage(chatId, "😵 Mera brain thak gaya. Ek second baad try karo!");
+    }
+  });
+
+  // ── General messages → AI reply ─────────────────────────────────────────────
   bot.on("message", async (msg) => {
     const chatId = msg.chat.id;
     const text = msg.text;
 
     if (!text) return;
-    if (text.startsWith("/song")) return; // handled above
+    // Skip if it's a command
+    if (text.startsWith("/")) return;
 
     try {
       const telegramId = chatId.toString();
@@ -125,7 +343,7 @@ export function startBot() {
       bot?.sendChatAction(chatId, "typing");
 
       const response = await openai.chat.completions.create({
-        model: "gpt-5.1",
+        model: "gpt-4.1-mini",
         messages: [
           { role: "system", content: SYSTEM_PROMPT },
           { role: "user", content: text },
@@ -133,11 +351,12 @@ export function startBot() {
         max_completion_tokens: 300,
       });
 
-      const reply = response.choices[0]?.message?.content || "Hmph, I didn't quite catch that.";
+      const reply =
+        response.choices[0]?.message?.content || "Hmph, I didn't quite catch that.";
       bot?.sendMessage(chatId, reply);
     } catch (error) {
       console.error("Error processing message:", error);
-      bot?.sendMessage(chatId, "Opps! My brain froze for a second. Try again?");
+      bot?.sendMessage(chatId, "Oops! My brain froze for a second. Try again? 😅");
     }
   });
 
