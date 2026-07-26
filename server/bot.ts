@@ -318,7 +318,7 @@ export function startBot() {
     }
   });
 
-  // ── General messages → AI reply ─────────────────────────────────────────────
+  // ── General messages → detect song intent OR AI reply ──────────────────────
   bot.on("message", async (msg) => {
     const chatId = msg.chat.id;
     const text = msg.text;
@@ -327,6 +327,51 @@ export function startBot() {
     // Skip if it's a command
     if (text.startsWith("/")) return;
 
+    // ── Song intent detection ──────────────────────────────────────────────
+    const songKeywords = [
+      "song", "songs", "gaana", "gaane", "gana", "music", "track",
+      "bhejo", "bhej do", "bhej de", "send karo", "sunao", "suna do",
+      "suna de", "play", "download", "bajao", "baja do",
+    ];
+    const lowerText = text.toLowerCase();
+    const isSongRequest = songKeywords.some(kw => lowerText.includes(kw));
+
+    if (isSongRequest) {
+      const thinkMsg = await bot?.sendMessage(chatId, "🎧 Samajh rahi hoon... ek second!", {
+        parse_mode: "Markdown",
+      });
+      bot?.sendChatAction(chatId, "upload_audio");
+
+      let filePath: string | null = null;
+      try {
+        const songName = await extractSongName(text);
+
+        bot?.editMessageText(`🔍 Searching: *${songName}*...`, {
+          chat_id: chatId,
+          message_id: thinkMsg?.message_id,
+          parse_mode: "Markdown",
+        });
+
+        filePath = await downloadSong(songName);
+        await bot?.sendAudio(chatId, filePath, {
+          caption: `🎵 *${songName}*\n\nEnjoy! 🎧 — Arora`,
+          parse_mode: "Markdown",
+        });
+
+        bot?.deleteMessage(chatId, thinkMsg?.message_id!).catch(() => {});
+      } catch (err) {
+        console.error("Song download error:", err);
+        bot?.editMessageText(
+          "😤 Yaar, vo song nahi mila. Thoda alag naam try kar?",
+          { chat_id: chatId, message_id: thinkMsg?.message_id }
+        );
+      } finally {
+        if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      }
+      return;
+    }
+
+    // ── Normal AI reply ────────────────────────────────────────────────────
     try {
       const telegramId = chatId.toString();
       let user = await storage.getTelegramUser(telegramId);
