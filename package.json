@@ -53,6 +53,7 @@
     "express-session": "^1.18.1",
     "fast-xml-parser": "^5.10.1",
     "framer-motion": "^11.18.2",
+    "genius-lyrics": "^4.4.7",
     "input-otp": "^1.4.2",
     "lucide-react": "^0.453.0",
     "memorystore": "^1.6.7",

@@ -2,11 +2,14 @@ import TelegramBot from "node-telegram-bot-api";
 import { storage } from "./storage";
 import OpenAI from "openai";
 import youtubeDl from "youtube-dl-exec";
+import Genius from "genius-lyrics";
 import fs from "fs";
 import path from "path";
 import os from "os";
 import { execSync } from "child_process";
 import { XMLParser } from "fast-xml-parser";
+
+const GeniusClient = new Genius.Client();
 
 const openai = new OpenAI({
   apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
@@ -94,6 +97,30 @@ async function getTopNews(): Promise<NewsItem[]> {
 
 // ─── Song Downloader ──────────────────────────────────────────────────────────
 
+interface SongResult {
+  filePath: string;
+  title: string;
+  artist: string;
+  durationSec: number;
+  durationFmt: string;
+  lyrics: string;
+  safeFilename: string;
+}
+
+function sanitizeFilename(name: string): string {
+  return name
+    .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .substring(0, 80);
+}
+
+function formatDuration(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
 async function extractSongName(userMessage: string): Promise<string> {
   const res = await openai.chat.completions.create({
     model: "gpt-4.1-mini",
@@ -110,11 +137,53 @@ async function extractSongName(userMessage: string): Promise<string> {
   return res.choices[0]?.message?.content?.trim() || userMessage;
 }
 
-async function downloadSong(songName: string): Promise<string> {
+async function fetchLyrics(title: string, artist: string): Promise<string> {
+  try {
+    const query = artist ? `${title} ${artist}` : title;
+    const results = await GeniusClient.songs.search(query);
+    if (!results.length) return "";
+    const song = results[0];
+    const full = await song.lyrics();
+    if (!full) return "";
+    // Return first ~10 lines only for caption preview
+    const lines = full.split("\n").filter((l: string) => l.trim().length > 0);
+    return lines.slice(0, 10).join("\n");
+  } catch {
+    return "";
+  }
+}
+
+async function downloadSong(songName: string): Promise<SongResult> {
   const tmpDir = os.tmpdir();
   const timestamp = Date.now();
-  const outputPath = path.join(tmpDir, `arora_song_${timestamp}.mp3`);
 
+  // ── 1. Fetch metadata first ──────────────────────────────────────────────
+  let title = songName;
+  let artist = "";
+  let durationSec = 0;
+
+  try {
+    const info = await youtubeDl(`ytsearch1:${songName}`, {
+      dumpSingleJson: true,
+      noPlaylist: true,
+      noWarnings: true,
+    }) as any;
+
+    title = info.track || info.title || songName;
+    artist = info.artist || info.uploader || "";
+    durationSec = info.duration || 0;
+
+    // Clean up auto-generated YouTube channel suffixes like "- Topic"
+    if (artist.endsWith(" - Topic")) artist = artist.replace(" - Topic", "");
+  } catch {
+    // Continue with defaults if metadata fetch fails
+  }
+
+  const durationFmt = durationSec ? formatDuration(durationSec) : "Unknown";
+  const safeFilename = sanitizeFilename(artist ? `${title} - ${artist}` : title);
+  const outputPath = path.join(tmpDir, `${safeFilename}_${timestamp}.mp3`);
+
+  // ── 2. Download audio ────────────────────────────────────────────────────
   await youtubeDl(`ytsearch1:${songName}`, {
     extractAudio: true,
     audioFormat: "mp3",
@@ -122,12 +191,43 @@ async function downloadSong(songName: string): Promise<string> {
     output: outputPath,
     noPlaylist: true,
     ffmpegLocation: FFMPEG_PATH,
+    noWarnings: true,
   });
 
-  if (fs.existsSync(outputPath)) return outputPath;
-  const files = fs.readdirSync(tmpDir).filter(f => f.startsWith(`arora_song_${timestamp}`));
-  if (files.length === 0) throw new Error("Downloaded song file not found");
-  return path.join(tmpDir, files[0]);
+  let filePath = outputPath;
+  if (!fs.existsSync(outputPath)) {
+    const files = fs.readdirSync(tmpDir).filter(f =>
+      f.includes(`_${timestamp}`) && f.endsWith(".mp3")
+    );
+    if (files.length === 0) throw new Error("Downloaded song file not found");
+    filePath = path.join(tmpDir, files[0]);
+  }
+
+  // ── 3. Fetch lyrics in parallel with download finishing ──────────────────
+  const lyrics = await fetchLyrics(title, artist);
+
+  return { filePath, title, artist, durationSec, durationFmt, lyrics, safeFilename };
+}
+
+function buildPremiumCaption(song: SongResult): string {
+  const lines: string[] = [];
+
+  lines.push(`🎵 *${song.title}*`);
+  lines.push(`━━━━━━━━━━━━━━━━━━━━`);
+  if (song.artist) lines.push(`👤 *Artist:* ${song.artist}`);
+  if (song.durationFmt !== "Unknown") lines.push(`⏱ *Duration:* ${song.durationFmt}`);
+  lines.push(`🎧 *Quality:* 128 kbps MP3`);
+  lines.push(`━━━━━━━━━━━━━━━━━━━━`);
+
+  if (song.lyrics) {
+    lines.push(`📝 *Lyrics Preview:*`);
+    lines.push(`_${song.lyrics.replace(/[_*[\]()~`>#+\-=|{}.!]/g, "\\$&").substring(0, 400)}_`);
+    lines.push(`━━━━━━━━━━━━━━━━━━━━`);
+  }
+
+  lines.push(`✨ _Sent by Arora with love_ 💕`);
+
+  return lines.join("\n");
 }
 
 // ─── Bot Setup ────────────────────────────────────────────────────────────────
@@ -179,28 +279,36 @@ export function startBot() {
       return;
     }
 
-    const thinkMsg = await bot?.sendMessage(chatId, "🎧 Samajh rahi hoon... ek second!", {
+    const thinkMsg = await bot?.sendMessage(chatId, "🎧 Samajh rahi hoon… ek second!", {
       parse_mode: "Markdown",
     });
     bot?.sendChatAction(chatId, "upload_audio");
 
     let filePath: string | null = null;
     try {
-      // Use AI to extract proper song name from natural language
       const songName = await extractSongName(rawInput);
 
-      // Update message with song name found
-      bot?.editMessageText(`🔍 Searching: *${songName}*...`, {
+      bot?.editMessageText(`🔍 Searching: *${songName}*…`, {
         chat_id: chatId,
         message_id: thinkMsg?.message_id,
         parse_mode: "Markdown",
       });
 
-      filePath = await downloadSong(songName);
-      await bot?.sendAudio(chatId, filePath, {
-        caption: `🎵 *${songName}*\n\nEnjoy! 🎧 — Arora`,
-        parse_mode: "Markdown",
-      });
+      const song = await downloadSong(songName);
+      filePath = song.filePath;
+
+      await bot?.sendAudio(
+        chatId,
+        song.filePath,
+        {
+          caption: buildPremiumCaption(song),
+          parse_mode: "Markdown",
+          title: song.title,
+          performer: song.artist || undefined,
+          duration: song.durationSec || undefined,
+        },
+        { filename: `${song.safeFilename}.mp3`, contentType: "audio/mpeg" }
+      );
 
       bot?.deleteMessage(chatId, thinkMsg?.message_id!).catch(() => {});
     } catch (err) {
@@ -337,7 +445,7 @@ export function startBot() {
     const isSongRequest = songKeywords.some(kw => lowerText.includes(kw));
 
     if (isSongRequest) {
-      const thinkMsg = await bot?.sendMessage(chatId, "🎧 Samajh rahi hoon... ek second!", {
+      const thinkMsg = await bot?.sendMessage(chatId, "🎧 Samajh rahi hoon… ek second!", {
         parse_mode: "Markdown",
       });
       bot?.sendChatAction(chatId, "upload_audio");
@@ -346,17 +454,27 @@ export function startBot() {
       try {
         const songName = await extractSongName(text);
 
-        bot?.editMessageText(`🔍 Searching: *${songName}*...`, {
+        bot?.editMessageText(`🔍 Searching: *${songName}*…`, {
           chat_id: chatId,
           message_id: thinkMsg?.message_id,
           parse_mode: "Markdown",
         });
 
-        filePath = await downloadSong(songName);
-        await bot?.sendAudio(chatId, filePath, {
-          caption: `🎵 *${songName}*\n\nEnjoy! 🎧 — Arora`,
-          parse_mode: "Markdown",
-        });
+        const song = await downloadSong(songName);
+        filePath = song.filePath;
+
+        await bot?.sendAudio(
+          chatId,
+          song.filePath,
+          {
+            caption: buildPremiumCaption(song),
+            parse_mode: "Markdown",
+            title: song.title,
+            performer: song.artist || undefined,
+            duration: song.durationSec || undefined,
+          },
+          { filename: `${song.safeFilename}.mp3`, contentType: "audio/mpeg" }
+        );
 
         bot?.deleteMessage(chatId, thinkMsg?.message_id!).catch(() => {});
       } catch (err) {
