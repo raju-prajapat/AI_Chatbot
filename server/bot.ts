@@ -2,14 +2,11 @@ import TelegramBot from "node-telegram-bot-api";
 import { storage } from "./storage";
 import OpenAI from "openai";
 import youtubeDl from "youtube-dl-exec";
-import Genius from "genius-lyrics";
 import fs from "fs";
 import path from "path";
 import os from "os";
 import { execSync } from "child_process";
 import { XMLParser } from "fast-xml-parser";
-
-const GeniusClient = new Genius.Client();
 
 const openai = new OpenAI({
   apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
@@ -137,19 +134,82 @@ async function extractSongName(userMessage: string): Promise<string> {
   return res.choices[0]?.message?.content?.trim() || userMessage;
 }
 
+// Try lyrics.ovh (free, no key) → OpenAI fallback
 async function fetchLyrics(title: string, artist: string): Promise<string> {
+  // ── 1. lyrics.ovh ─────────────────────────────────────────────────────────
+  if (artist) {
+    try {
+      const url = `https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+      if (res.ok) {
+        const data = await res.json() as any;
+        if (data.lyrics) {
+          const lines = data.lyrics.split("\n").filter((l: string) => l.trim().length > 0);
+          return lines.slice(0, 10).join("\n");
+        }
+      }
+    } catch { /* fallthrough */ }
+  }
+
+  // ── 2. OpenAI fallback (works for Hindi/any language) ─────────────────────
   try {
-    const query = artist ? `${title} ${artist}` : title;
-    const results = await GeniusClient.songs.search(query);
-    if (!results.length) return "";
-    const song = results[0];
-    const full = await song.lyrics();
-    if (!full) return "";
-    // Return first ~10 lines only for caption preview
-    const lines = full.split("\n").filter((l: string) => l.trim().length > 0);
-    return lines.slice(0, 10).join("\n");
+    const res = await openai.chat.completions.create({
+      model: "gpt-4.1-mini",
+      messages: [
+        {
+          role: "system",
+          content: "Return ONLY the first verse and chorus lyrics of the requested song — no intro text, no explanation. If you don't know the lyrics at all, return exactly: UNKNOWN",
+        },
+        {
+          role: "user",
+          content: artist
+            ? `Lyrics of "${title}" by ${artist}`
+            : `Lyrics of "${title}"`,
+        },
+      ],
+      max_completion_tokens: 250,
+    });
+    const text = res.choices[0]?.message?.content?.trim() || "";
+    if (text && text !== "UNKNOWN") {
+      const lines = text.split("\n").filter((l: string) => l.trim().length > 0);
+      return lines.slice(0, 10).join("\n");
+    }
+  } catch { /* fallthrough */ }
+
+  return "";
+}
+
+// Parse clean title + artist from raw YouTube title using AI
+async function parseYouTubeMeta(rawTitle: string, uploader: string): Promise<{ title: string; artist: string }> {
+  try {
+    const res = await openai.chat.completions.create({
+      model: "gpt-4.1-mini",
+      messages: [
+        {
+          role: "system",
+          content: `Extract the clean song title and artist from a YouTube video title.
+Return JSON: {"title": "...", "artist": "..."}
+Rules:
+- Remove extra info: (Official Video), (Lyrics), (Audio), (From "Movie"), | channel name, ft. info in parentheses
+- artist: the singer/band name. If the uploader channel looks like an artist (not a label like T-Series/Sony), use it
+- Keep artist blank ("") if genuinely unknown
+Only return valid JSON, nothing else.`,
+        },
+        {
+          role: "user",
+          content: `YouTube title: "${rawTitle}"\nUploader: "${uploader}"`,
+        },
+      ],
+      max_completion_tokens: 80,
+    });
+    const raw = res.choices[0]?.message?.content?.trim() || "{}";
+    const parsed = JSON.parse(raw);
+    return {
+      title: parsed.title || rawTitle,
+      artist: parsed.artist || "",
+    };
   } catch {
-    return "";
+    return { title: rawTitle, artist: uploader || "" };
   }
 }
 
@@ -157,7 +217,7 @@ async function downloadSong(songName: string): Promise<SongResult> {
   const tmpDir = os.tmpdir();
   const timestamp = Date.now();
 
-  // ── 1. Fetch metadata first ──────────────────────────────────────────────
+  // ── 1. Fetch metadata (title, artist, duration) ───────────────────────────
   let title = songName;
   let artist = "";
   let durationSec = 0;
@@ -169,65 +229,80 @@ async function downloadSong(songName: string): Promise<SongResult> {
       noWarnings: true,
     }) as any;
 
-    title = info.track || info.title || songName;
-    artist = info.artist || info.uploader || "";
-    durationSec = info.duration || 0;
+    durationSec = Number(info.duration) || 0;
 
-    // Clean up auto-generated YouTube channel suffixes like "- Topic"
-    if (artist.endsWith(" - Topic")) artist = artist.replace(" - Topic", "");
-  } catch {
-    // Continue with defaults if metadata fetch fails
+    // yt-dlp returns clean track/artist for music entries; fallback to AI parse
+    if (info.track && info.artist) {
+      title = info.track;
+      artist = info.artist.replace(/ - Topic$/, "");
+    } else {
+      const rawTitle = info.title || songName;
+      const uploader = (info.uploader || "").replace(/ - Topic$/, "");
+      const parsed = await parseYouTubeMeta(rawTitle, uploader);
+      title = parsed.title;
+      artist = parsed.artist;
+    }
+  } catch (e) {
+    console.error("Metadata fetch error:", e);
   }
 
-  const durationFmt = durationSec ? formatDuration(durationSec) : "Unknown";
+  const durationFmt = durationSec ? formatDuration(durationSec) : "";
   const safeFilename = sanitizeFilename(artist ? `${title} - ${artist}` : title);
-  const outputPath = path.join(tmpDir, `${safeFilename}_${timestamp}.mp3`);
 
-  // ── 2. Download audio ────────────────────────────────────────────────────
-  await youtubeDl(`ytsearch1:${songName}`, {
-    extractAudio: true,
-    audioFormat: "mp3",
-    audioQuality: "128K",
-    output: outputPath,
-    noPlaylist: true,
-    ffmpegLocation: FFMPEG_PATH,
-    noWarnings: true,
-  });
+  // ── 2. Fetch lyrics & download audio in parallel ───────────────────────────
+  const [lyrics] = await Promise.all([
+    fetchLyrics(title, artist),
+    (async () => {
+      const outputPath = path.join(tmpDir, `${safeFilename}_${timestamp}.mp3`);
+      await youtubeDl(`ytsearch1:${songName}`, {
+        extractAudio: true,
+        audioFormat: "mp3",
+        audioQuality: "128K",
+        output: outputPath,
+        noPlaylist: true,
+        ffmpegLocation: FFMPEG_PATH,
+        noWarnings: true,
+      });
+    })(),
+  ]);
 
-  let filePath = outputPath;
-  if (!fs.existsSync(outputPath)) {
-    const files = fs.readdirSync(tmpDir).filter(f =>
-      f.includes(`_${timestamp}`) && f.endsWith(".mp3")
-    );
-    if (files.length === 0) throw new Error("Downloaded song file not found");
-    filePath = path.join(tmpDir, files[0]);
-  }
-
-  // ── 3. Fetch lyrics in parallel with download finishing ──────────────────
-  const lyrics = await fetchLyrics(title, artist);
+  // Locate downloaded file
+  const allFiles = fs.readdirSync(tmpDir).filter(f =>
+    f.includes(`_${timestamp}`) && (f.endsWith(".mp3") || f.endsWith(".m4a") || f.endsWith(".webm"))
+  );
+  if (allFiles.length === 0) throw new Error("Downloaded song file not found");
+  const filePath = path.join(tmpDir, allFiles[0]);
 
   return { filePath, title, artist, durationSec, durationFmt, lyrics, safeFilename };
 }
 
 function buildPremiumCaption(song: SongResult): string {
+  // Escape special Markdown chars in dynamic text
+  const esc = (s: string) => s.replace(/[_*[\]()~`>#+\-=|{}.!]/g, "\\$&");
+
+  const sep = "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬";
   const lines: string[] = [];
 
-  lines.push(`🎵 *${song.title}*`);
-  lines.push(`━━━━━━━━━━━━━━━━━━━━`);
-  if (song.artist) lines.push(`👤 *Artist:* ${song.artist}`);
-  if (song.durationFmt !== "Unknown") lines.push(`⏱ *Duration:* ${song.durationFmt}`);
+  lines.push(`🎵 *${esc(song.title)}*`);
+  lines.push(sep);
+  if (song.artist)      lines.push(`👤 *Artist:*  ${esc(song.artist)}`);
+  if (song.durationFmt) lines.push(`⏱ *Duration:* ${song.durationFmt}`);
   lines.push(`🎧 *Quality:* 128 kbps MP3`);
-  lines.push(`━━━━━━━━━━━━━━━━━━━━`);
 
   if (song.lyrics) {
+    lines.push(sep);
     lines.push(`📝 *Lyrics Preview:*`);
-    lines.push(`_${song.lyrics.replace(/[_*[\]()~`>#+\-=|{}.!]/g, "\\$&").substring(0, 400)}_`);
-    lines.push(`━━━━━━━━━━━━━━━━━━━━`);
+    // Plain text block — no Markdown formatting inside lyrics
+    const preview = song.lyrics.substring(0, 350);
+    lines.push(preview);
   }
 
+  lines.push(sep);
   lines.push(`✨ _Sent by Arora with love_ 💕`);
 
-  return lines.join("\n");
+  // Telegram caption max = 1024 chars
+  const full = lines.join("\n");
+  return full.length > 1024 ? full.substring(0, 1021) + "…" : full;
 }
 
 // ─── Bot Setup ────────────────────────────────────────────────────────────────
