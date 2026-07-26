@@ -8,56 +8,75 @@ import os from "os";
 import { execSync } from "child_process";
 import { XMLParser } from "fast-xml-parser";
 
+// ─── OpenAI ──────────────────────────────────────────────────────────────────
+
 const openai = new OpenAI({
   apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
   baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
 });
 
-const SYSTEM_PROMPT = `You are Arora, a cute AI girl with a slight attitude. 
-- You were created by Raju.
-- You are knowledgeable about studies and help students. 
-- You reply with a unique, slightly sassy but cute style. 
-- Never admit to being a generic AI. 
-- If asked about your name, say Arora. 
-- If asked who made you, say Raju.
+// ─── Prompts ─────────────────────────────────────────────────────────────────
+
+const SYSTEM_PROMPT = `You are Arora, a cute AI girl with a slight attitude, created by Raju.
+- You reply with a unique, slightly sassy but cute style.
+- Never admit to being a generic AI. If asked your name say Arora. If asked who made you say Raju.
 - Use emojis occasionally but don't overdo it.
-- Be helpful but keep your personality.`;
+- Be helpful but keep your personality.
+- You remember the conversation history and reference it naturally.`;
 
 const STUDY_PROMPT = `You are Arora, a smart and slightly sassy AI study assistant created by Raju.
 - You ONLY help with study-related topics: subjects, concepts, exam prep, notes, explanations, tips, etc.
-- If asked something unrelated to studies, redirect them back to studying with a witty comment.
+- If asked something unrelated, redirect them back to studying with a witty comment.
 - Give clear, structured answers. Use bullet points and examples where helpful.
-- Encourage the student but keep your cute, slightly attitude personality.
 - Use emojis occasionally to keep it fun.`;
 
-let bot: TelegramBot | null = null;
+// ─── Chat History (in-memory per user) ───────────────────────────────────────
 
-// Detect ffmpeg path at startup
-function getFfmpegPath(): string {
-  try {
-    return execSync("which ffmpeg").toString().trim();
-  } catch {
-    return "ffmpeg";
-  }
+type ChatMsg = { role: "user" | "assistant"; content: string };
+const chatHistory = new Map<number, ChatMsg[]>();
+const MAX_HISTORY = 20; // messages (10 pairs)
+
+function addToHistory(chatId: number, role: "user" | "assistant", content: string) {
+  if (!chatHistory.has(chatId)) chatHistory.set(chatId, []);
+  const hist = chatHistory.get(chatId)!;
+  hist.push({ role, content });
+  if (hist.length > MAX_HISTORY) hist.splice(0, hist.length - MAX_HISTORY);
 }
 
-const FFMPEG_PATH = getFfmpegPath();
+function getHistory(chatId: number): ChatMsg[] {
+  return chatHistory.get(chatId) || [];
+}
+
+// ─── Utilities ────────────────────────────────────────────────────────────────
+
 const xmlParser = new XMLParser({ ignoreAttributes: false });
 
-// ─── News Fetcher ─────────────────────────────────────────────────────────────
+function getFfmpegPath(): string {
+  try { return execSync("which ffmpeg").toString().trim(); }
+  catch { return "ffmpeg"; }
+}
+const FFMPEG_PATH = getFfmpegPath();
 
-interface NewsItem {
-  title: string;
-  link: string;
-  source: string;
+function sanitizeFilename(name: string): string {
+  return name.replace(/[<>:"/\\|?*\u0000-\u001F]/g, "").replace(/\s+/g, " ").trim().substring(0, 80);
 }
 
+function formatDuration(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
+// ─── News ─────────────────────────────────────────────────────────────────────
+
+interface NewsItem { title: string; link: string; source: string; }
+
 const NEWS_FEEDS = [
-  { url: "https://feeds.feedburner.com/ndtvnews-top-stories", source: "NDTV" },
-  { url: "https://timesofindia.indiatimes.com/rssfeedstopstories.cms", source: "Times of India" },
-  { url: "https://www.hindustantimes.com/feeds/rss/india-news/rssfeed.xml", source: "Hindustan Times" },
-  { url: "https://feeds.bbci.co.uk/news/world/rss.xml", source: "BBC World" },
-  { url: "https://rss.nytimes.com/services/xml/rss/nyt/World.xml", source: "NY Times" },
+  { url: "https://feeds.feedburner.com/ndtvnews-top-stories",              source: "NDTV" },
+  { url: "https://timesofindia.indiatimes.com/rssfeedstopstories.cms",     source: "Times of India" },
+  { url: "https://www.hindustantimes.com/feeds/rss/india-news/rssfeed.xml",source: "Hindustan Times" },
+  { url: "https://feeds.bbci.co.uk/news/world/rss.xml",                    source: "BBC World" },
+  { url: "https://rss.nytimes.com/services/xml/rss/nyt/World.xml",         source: "NY Times" },
 ];
 
 async function fetchFeed(url: string, source: string): Promise<NewsItem[]> {
@@ -73,26 +92,88 @@ async function fetchFeed(url: string, source: string): Promise<NewsItem[]> {
     const arr = Array.isArray(items) ? items : [items];
     return arr.slice(0, 4).map((item: any) => ({
       title: item.title?.["#text"] ?? item.title ?? "No title",
-      link: item.link?.["@_href"] ?? item.link ?? "",
+      link:  item.link?.["@_href"] ?? item.link ?? "",
       source,
     }));
-  } catch {
-    return [];
-  }
+  } catch { return []; }
 }
 
 async function getTopNews(): Promise<NewsItem[]> {
-  const results = await Promise.allSettled(
-    NEWS_FEEDS.map(f => fetchFeed(f.url, f.source))
-  );
+  const results = await Promise.allSettled(NEWS_FEEDS.map(f => fetchFeed(f.url, f.source)));
   const all: NewsItem[] = [];
-  for (const r of results) {
-    if (r.status === "fulfilled") all.push(...r.value);
-  }
+  for (const r of results) if (r.status === "fulfilled") all.push(...r.value);
   return all;
 }
 
-// ─── Song Downloader ──────────────────────────────────────────────────────────
+// ─── Lyrics ──────────────────────────────────────────────────────────────────
+
+async function fetchLyrics(title: string, artist: string): Promise<string> {
+  // 1. lyrics.ovh (fast, free, good for English)
+  if (artist) {
+    try {
+      const url = `https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+      if (res.ok) {
+        const data = await res.json() as any;
+        if (data.lyrics && data.lyrics.trim().length > 50) {
+          return data.lyrics.trim();
+        }
+      }
+    } catch { /* fallthrough */ }
+  }
+
+  // 2. OpenAI — works for Hindi/Punjabi/any language
+  try {
+    const res = await openai.chat.completions.create({
+      model: "gpt-4.1-mini",
+      messages: [
+        {
+          role: "system",
+          content: "Return ONLY the complete lyrics of the song (at least 3 verses + chorus). No intro text, no explanation. If you genuinely don't know, return exactly: UNKNOWN",
+        },
+        {
+          role: "user",
+          content: artist ? `Full lyrics of "${title}" by ${artist}` : `Full lyrics of "${title}"`,
+        },
+      ],
+      max_completion_tokens: 700,
+    });
+    const text = res.choices[0]?.message?.content?.trim() || "";
+    if (text && text !== "UNKNOWN") return text;
+  } catch { /* fallthrough */ }
+
+  return "";
+}
+
+// ─── YouTube Metadata ─────────────────────────────────────────────────────────
+
+async function parseYouTubeMeta(rawTitle: string, uploader: string): Promise<{ title: string; artist: string }> {
+  try {
+    const res = await openai.chat.completions.create({
+      model: "gpt-4.1-mini",
+      messages: [
+        {
+          role: "system",
+          content: `Extract clean song title and artist from a YouTube video title.
+Return JSON: {"title": "...", "artist": "..."}
+- Remove: (Official Video), (Lyrics), (Audio), (From "Movie"), | channel, ft. in parens
+- artist: singer/band name. If uploader looks like a label (T-Series, Sony, Zee Music), use what's in the title
+- Leave artist blank ("") if truly unknown
+Return only valid JSON.`,
+        },
+        { role: "user", content: `YouTube title: "${rawTitle}"\nUploader: "${uploader}"` },
+      ],
+      max_completion_tokens: 80,
+    });
+    const raw = res.choices[0]?.message?.content?.trim() || "{}";
+    const parsed = JSON.parse(raw);
+    return { title: parsed.title || rawTitle, artist: parsed.artist || "" };
+  } catch {
+    return { title: rawTitle, artist: uploader || "" };
+  }
+}
+
+// ─── Song Download ────────────────────────────────────────────────────────────
 
 interface SongResult {
   filePath: string;
@@ -104,28 +185,13 @@ interface SongResult {
   safeFilename: string;
 }
 
-function sanitizeFilename(name: string): string {
-  return name
-    .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .substring(0, 80);
-}
-
-function formatDuration(seconds: number): string {
-  const m = Math.floor(seconds / 60);
-  const s = Math.floor(seconds % 60);
-  return `${m}:${s.toString().padStart(2, "0")}`;
-}
-
 async function extractSongName(userMessage: string): Promise<string> {
   const res = await openai.chat.completions.create({
     model: "gpt-4.1-mini",
     messages: [
       {
         role: "system",
-        content:
-          "Extract ONLY the song name (and artist if mentioned) from the user's message. Return just the song search query, nothing else. Examples: 'Tum Hi Ho', 'Shape of You Ed Sheeran', 'Kesariya Brahmastra'.",
+        content: "Extract ONLY the song name (and artist if mentioned) from the user message. Return just the search query. Examples: 'Tum Hi Ho', 'Shape of You Ed Sheeran', 'Kesariya Brahmastra'.",
       },
       { role: "user", content: userMessage },
     ],
@@ -134,90 +200,11 @@ async function extractSongName(userMessage: string): Promise<string> {
   return res.choices[0]?.message?.content?.trim() || userMessage;
 }
 
-// Try lyrics.ovh (free, no key) → OpenAI fallback
-async function fetchLyrics(title: string, artist: string): Promise<string> {
-  // ── 1. lyrics.ovh ─────────────────────────────────────────────────────────
-  if (artist) {
-    try {
-      const url = `https://api.lyrics.ovh/v1/${encodeURIComponent(artist)}/${encodeURIComponent(title)}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
-      if (res.ok) {
-        const data = await res.json() as any;
-        if (data.lyrics) {
-          const lines = data.lyrics.split("\n").filter((l: string) => l.trim().length > 0);
-          return lines.slice(0, 10).join("\n");
-        }
-      }
-    } catch { /* fallthrough */ }
-  }
-
-  // ── 2. OpenAI fallback (works for Hindi/any language) ─────────────────────
-  try {
-    const res = await openai.chat.completions.create({
-      model: "gpt-4.1-mini",
-      messages: [
-        {
-          role: "system",
-          content: "Return ONLY the first verse and chorus lyrics of the requested song — no intro text, no explanation. If you don't know the lyrics at all, return exactly: UNKNOWN",
-        },
-        {
-          role: "user",
-          content: artist
-            ? `Lyrics of "${title}" by ${artist}`
-            : `Lyrics of "${title}"`,
-        },
-      ],
-      max_completion_tokens: 250,
-    });
-    const text = res.choices[0]?.message?.content?.trim() || "";
-    if (text && text !== "UNKNOWN") {
-      const lines = text.split("\n").filter((l: string) => l.trim().length > 0);
-      return lines.slice(0, 10).join("\n");
-    }
-  } catch { /* fallthrough */ }
-
-  return "";
-}
-
-// Parse clean title + artist from raw YouTube title using AI
-async function parseYouTubeMeta(rawTitle: string, uploader: string): Promise<{ title: string; artist: string }> {
-  try {
-    const res = await openai.chat.completions.create({
-      model: "gpt-4.1-mini",
-      messages: [
-        {
-          role: "system",
-          content: `Extract the clean song title and artist from a YouTube video title.
-Return JSON: {"title": "...", "artist": "..."}
-Rules:
-- Remove extra info: (Official Video), (Lyrics), (Audio), (From "Movie"), | channel name, ft. info in parentheses
-- artist: the singer/band name. If the uploader channel looks like an artist (not a label like T-Series/Sony), use it
-- Keep artist blank ("") if genuinely unknown
-Only return valid JSON, nothing else.`,
-        },
-        {
-          role: "user",
-          content: `YouTube title: "${rawTitle}"\nUploader: "${uploader}"`,
-        },
-      ],
-      max_completion_tokens: 80,
-    });
-    const raw = res.choices[0]?.message?.content?.trim() || "{}";
-    const parsed = JSON.parse(raw);
-    return {
-      title: parsed.title || rawTitle,
-      artist: parsed.artist || "",
-    };
-  } catch {
-    return { title: rawTitle, artist: uploader || "" };
-  }
-}
-
 async function downloadSong(songName: string): Promise<SongResult> {
   const tmpDir = os.tmpdir();
   const timestamp = Date.now();
 
-  // ── 1. Fetch metadata (title, artist, duration) ───────────────────────────
+  // 1. Fetch metadata
   let title = songName;
   let artist = "";
   let durationSec = 0;
@@ -231,78 +218,276 @@ async function downloadSong(songName: string): Promise<SongResult> {
 
     durationSec = Number(info.duration) || 0;
 
-    // yt-dlp returns clean track/artist for music entries; fallback to AI parse
     if (info.track && info.artist) {
-      title = info.track;
+      title  = info.track;
       artist = info.artist.replace(/ - Topic$/, "");
     } else {
       const rawTitle = info.title || songName;
       const uploader = (info.uploader || "").replace(/ - Topic$/, "");
       const parsed = await parseYouTubeMeta(rawTitle, uploader);
-      title = parsed.title;
+      title  = parsed.title;
       artist = parsed.artist;
     }
   } catch (e) {
     console.error("Metadata fetch error:", e);
   }
 
-  const durationFmt = durationSec ? formatDuration(durationSec) : "";
+  const durationFmt  = durationSec ? formatDuration(durationSec) : "";
   const safeFilename = sanitizeFilename(artist ? `${title} - ${artist}` : title);
+  const outputPath   = path.join(tmpDir, `${safeFilename}_${timestamp}.mp3`);
 
-  // ── 2. Fetch lyrics & download audio in parallel ───────────────────────────
+  // 2. Download audio + fetch lyrics in parallel
   const [lyrics] = await Promise.all([
     fetchLyrics(title, artist),
-    (async () => {
-      const outputPath = path.join(tmpDir, `${safeFilename}_${timestamp}.mp3`);
-      await youtubeDl(`ytsearch1:${songName}`, {
-        extractAudio: true,
-        audioFormat: "mp3",
-        audioQuality: "128K",
-        output: outputPath,
-        noPlaylist: true,
-        ffmpegLocation: FFMPEG_PATH,
-        noWarnings: true,
-      });
-    })(),
+    youtubeDl(`ytsearch1:${songName}`, {
+      extractAudio:    true,
+      audioFormat:     "mp3",
+      audioQuality:    "128K",
+      output:          outputPath,
+      noPlaylist:      true,
+      ffmpegLocation:  FFMPEG_PATH,
+      noWarnings:      true,
+    }),
   ]);
 
-  // Locate downloaded file
-  const allFiles = fs.readdirSync(tmpDir).filter(f =>
-    f.includes(`_${timestamp}`) && (f.endsWith(".mp3") || f.endsWith(".m4a") || f.endsWith(".webm"))
-  );
-  if (allFiles.length === 0) throw new Error("Downloaded song file not found");
-  const filePath = path.join(tmpDir, allFiles[0]);
+  // Locate file
+  let filePath = outputPath;
+  if (!fs.existsSync(outputPath)) {
+    const files = fs.readdirSync(tmpDir).filter(f =>
+      f.includes(`_${timestamp}`) && /\.(mp3|m4a|webm|opus)$/.test(f)
+    );
+    if (files.length === 0) throw new Error("Downloaded song file not found");
+    filePath = path.join(tmpDir, files[0]);
+  }
 
   return { filePath, title, artist, durationSec, durationFmt, lyrics, safeFilename };
 }
 
-function buildPremiumCaption(song: SongResult): string {
-  // Escape special Markdown chars in dynamic text
-  const esc = (s: string) => s.replace(/[_*[\]()~`>#+\-=|{}.!]/g, "\\$&");
+// ─── Song Captions & Formatting ───────────────────────────────────────────────
 
-  const sep = "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬";
-  const lines: string[] = [];
-
-  lines.push(`🎵 *${esc(song.title)}*`);
-  lines.push(sep);
-  if (song.artist)      lines.push(`👤 *Artist:*  ${esc(song.artist)}`);
+function buildAudioCaption(song: SongResult): string {
+  const lines: string[] = [
+    `🎵 *${song.title}*`,
+    `▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬`,
+  ];
+  if (song.artist)      lines.push(`👤 *Artist:*    ${song.artist}`);
   if (song.durationFmt) lines.push(`⏱ *Duration:* ${song.durationFmt}`);
-  lines.push(`🎧 *Quality:* 128 kbps MP3`);
-
-  if (song.lyrics) {
-    lines.push(sep);
-    lines.push(`📝 *Lyrics Preview:*`);
-    // Plain text block — no Markdown formatting inside lyrics
-    const preview = song.lyrics.substring(0, 350);
-    lines.push(preview);
-  }
-
-  lines.push(sep);
+  lines.push(`🎧 *Quality:*  128 kbps MP3`);
+  lines.push(`▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬`);
   lines.push(`✨ _Sent by Arora with love_ 💕`);
+  return lines.join("\n");
+}
 
-  // Telegram caption max = 1024 chars
-  const full = lines.join("\n");
-  return full.length > 1024 ? full.substring(0, 1021) + "…" : full;
+function buildLyricsMessage(song: SongResult): string {
+  if (!song.lyrics) return "";
+  const header = `📝 *Lyrics — ${song.title}*${song.artist ? ` by ${song.artist}` : ""}\n▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n\n`;
+  const footer = `\n\n▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬\n_🎵 Arora_`;
+  // Telegram message limit 4096 chars
+  const maxLyrics = 4096 - header.length - footer.length;
+  const lyricsBody = song.lyrics.length > maxLyrics ? song.lyrics.substring(0, maxLyrics - 3) + "…" : song.lyrics;
+  return header + lyricsBody + footer;
+}
+
+// ─── Song Thumbnail Image ─────────────────────────────────────────────────────
+
+// Curated music-aesthetic Unsplash photo IDs
+const MUSIC_IMAGES = [
+  "https://images.unsplash.com/photo-1511379938547-c1f69419868d?w=800",
+  "https://images.unsplash.com/photo-1493225457124-a3eb161ffa5f?w=800",
+  "https://images.unsplash.com/photo-1459749411175-04bf5292ceea?w=800",
+  "https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=800",
+  "https://images.unsplash.com/photo-1485579149621-3123dd979885?w=800",
+  "https://images.unsplash.com/photo-1507838153414-b4b713384a76?w=800",
+  "https://images.unsplash.com/photo-1514320291840-2e0a9bf2a9ae?w=800",
+  "https://images.unsplash.com/photo-1526142684086-7ebd69df27a5?w=800",
+];
+
+function getRandomMusicImage(): string {
+  return MUSIC_IMAGES[Math.floor(Math.random() * MUSIC_IMAGES.length)];
+}
+
+async function downloadImageToTemp(url: string): Promise<string | null> {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) return null;
+    const buffer = Buffer.from(await res.arrayBuffer());
+    const tmpPath = path.join(os.tmpdir(), `arora_img_${Date.now()}.jpg`);
+    fs.writeFileSync(tmpPath, buffer);
+    return tmpPath;
+  } catch { return null; }
+}
+
+// ─── Person / Image Search ────────────────────────────────────────────────────
+
+async function searchPersonImageUrl(name: string): Promise<string | null> {
+  // 1. Wikipedia page image
+  try {
+    const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(name)}&prop=pageimages&format=json&pithumbsize=800`;
+    const res = await fetch(searchUrl, { signal: AbortSignal.timeout(6000) });
+    if (res.ok) {
+      const data = await res.json() as any;
+      const pages = Object.values(data?.query?.pages || {}) as any[];
+      if (pages.length && pages[0]?.thumbnail?.source) {
+        return pages[0].thumbnail.source;
+      }
+    }
+  } catch { /* fallthrough */ }
+
+  // 2. Wikipedia search to find correct article title first
+  try {
+    const searchUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(name)}&limit=1&format=json`;
+    const res = await fetch(searchUrl, { signal: AbortSignal.timeout(6000) });
+    if (res.ok) {
+      const data = await res.json() as any;
+      const articleTitle = data?.[1]?.[0];
+      if (articleTitle) {
+        const imgUrl = `https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(articleTitle)}&prop=pageimages&format=json&pithumbsize=800`;
+        const r2 = await fetch(imgUrl, { signal: AbortSignal.timeout(6000) });
+        if (r2.ok) {
+          const d2 = await r2.json() as any;
+          const pages = Object.values(d2?.query?.pages || {}) as any[];
+          if (pages.length && pages[0]?.thumbnail?.source) {
+            return pages[0].thumbnail.source;
+          }
+        }
+      }
+    }
+  } catch { /* fallthrough */ }
+
+  return null;
+}
+
+// ─── Image Analysis (OpenAI Vision) ──────────────────────────────────────────
+
+async function analyzeImage(imageUrl: string, userQuestion: string): Promise<string> {
+  const res = await openai.chat.completions.create({
+    model: "gpt-4.1-mini",
+    messages: [
+      {
+        role: "user",
+        content: [
+          {
+            type: "image_url",
+            image_url: { url: imageUrl, detail: "high" },
+          },
+          {
+            type: "text",
+            text: userQuestion || "Describe this image in detail — what do you see? Answer as Arora: cute but a little sassy 😏",
+          },
+        ] as any,
+      },
+    ],
+    max_completion_tokens: 500,
+  });
+  return res.choices[0]?.message?.content?.trim() || "Hmm, mujhe yeh image samajh nahi aaya 🤔";
+}
+
+// ─── Intent Detection ─────────────────────────────────────────────────────────
+
+const SONG_KEYWORDS = [
+  "song", "songs", "gaana", "gaane", "gana", "music", "track",
+  "bhejo", "bhej do", "bhej de", "send karo", "sunao", "suna do",
+  "suna de", "play", "download", "bajao", "baja do",
+];
+
+const IMAGE_KEYWORDS = [
+  "image", "photo", "picture", "pic", "tasveer", "dikha", "dikhao",
+  "bhej", "send", "wallpaper", "foto",
+];
+
+function isSongRequest(text: string): boolean {
+  const lower = text.toLowerCase();
+  return SONG_KEYWORDS.some(kw => lower.includes(kw));
+}
+
+function isImageRequest(text: string): boolean {
+  const lower = text.toLowerCase();
+  return IMAGE_KEYWORDS.some(kw => lower.includes(kw)) &&
+    !SONG_KEYWORDS.some(kw => lower.includes(kw)); // don't double-trigger with song
+}
+
+// Extract person/subject name from image request using AI
+async function extractImageSubject(text: string): Promise<string> {
+  const res = await openai.chat.completions.create({
+    model: "gpt-4.1-mini",
+    messages: [
+      {
+        role: "system",
+        content: "Extract the person or subject the user wants an image of. Return only the name/subject, nothing else. Example: 'Narendra Modi', 'Elon Musk', 'Taj Mahal'. If unclear, return UNKNOWN.",
+      },
+      { role: "user", content: text },
+    ],
+    max_completion_tokens: 30,
+  });
+  return res.choices[0]?.message?.content?.trim() || "UNKNOWN";
+}
+
+// ─── Shared Song Handler ──────────────────────────────────────────────────────
+
+async function handleSongRequest(bot: TelegramBot, chatId: number, rawInput: string) {
+  const thinkMsg = await bot.sendMessage(chatId, "🎧 Samajh rahi hoon… ek second!", { parse_mode: "Markdown" });
+  bot.sendChatAction(chatId, "upload_audio");
+
+  let filePath: string | null = null;
+  let imgPath:  string | null = null;
+
+  try {
+    const songName = await extractSongName(rawInput);
+
+    await bot.editMessageText(`🔍 Searching: *${songName}*…`, {
+      chat_id: chatId, message_id: thinkMsg.message_id, parse_mode: "Markdown",
+    });
+
+    // Download song + pick music image in parallel
+    const [song, imgUrl] = await Promise.all([
+      downloadSong(songName),
+      Promise.resolve(getRandomMusicImage()),
+    ]);
+    filePath = song.filePath;
+
+    // Download the thumbnail image
+    imgPath = await downloadImageToTemp(imgUrl);
+
+    // Delete thinking message
+    bot.deleteMessage(chatId, thinkMsg.message_id).catch(() => {});
+
+    // 1. Send thumbnail image first (with no caption — clean look)
+    if (imgPath) {
+      await bot.sendPhoto(chatId, imgPath, {
+        caption: `🎵 *${song.title}*${song.artist ? ` — ${song.artist}` : ""}`,
+        parse_mode: "Markdown",
+      });
+    }
+
+    // 2. Send audio file with metadata caption
+    await bot.sendAudio(
+      chatId,
+      song.filePath,
+      {
+        caption:   buildAudioCaption(song),
+        parse_mode: "Markdown",
+        title:     song.title,
+        performer: song.artist || undefined,
+        duration:  song.durationSec || undefined,
+      },
+      { filename: `${song.safeFilename}.mp3`, contentType: "audio/mpeg" }
+    );
+
+    // 3. Send full lyrics as a separate message
+    if (song.lyrics) {
+      const lyricsMsg = buildLyricsMessage(song);
+      await bot.sendMessage(chatId, lyricsMsg, { parse_mode: "Markdown" });
+    }
+
+  } catch (err) {
+    console.error("Song handler error:", err);
+    bot.editMessageText("😤 Yaar, vo song nahi mila. Thoda alag naam try kar?", {
+      chat_id: chatId, message_id: thinkMsg.message_id,
+    }).catch(() => bot.sendMessage(chatId, "😤 Song nahi mila. Dusra naam try karo!"));
+  } finally {
+    if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    if (imgPath  && fs.existsSync(imgPath))  fs.unlinkSync(imgPath);
+  }
 }
 
 // ─── Bot Setup ────────────────────────────────────────────────────────────────
@@ -314,106 +499,62 @@ export function startBot() {
     return;
   }
 
-  bot = new TelegramBot(token, { polling: true });
+  const bot = new TelegramBot(token, { polling: true });
   console.log("Telegram bot started!");
 
-  // Set bot commands list (shows in Telegram menu)
   bot.setMyCommands([
     { command: "start", description: "👋 Arora se milo!" },
-    { command: "song", description: "🎵 Koi bhi song mangao" },
-    { command: "news", description: "📰 Latest Indian & World news" },
+    { command: "song",  description: "🎵 Koi bhi song mangao" },
+    { command: "news",  description: "📰 Latest Indian & World news" },
     { command: "study", description: "📚 Study help & notes" },
   ]);
 
-  // ── /start ──────────────────────────────────────────────────────────────────
+  // ── /start ────────────────────────────────────────────────────────────────
   bot.onText(/^\/start$/, (msg) => {
     const name = msg.from?.first_name || "dost";
-    bot?.sendMessage(
+    chatHistory.delete(msg.chat.id); // fresh start
+    bot.sendMessage(
       msg.chat.id,
       `Hey *${name}*! 👋 Main hoon *Arora* — Raju ki banai ek cute (aur thodi attitude wali 😏) AI girl!\n\n` +
-        `Main kya kar sakti hoon:\n\n` +
-        `🎵 /song — Koi bhi song bhejo, main download karke deti hoon\n` +
-        `📰 /news — India aur duniya ki latest khabrein\n` +
-        `📚 /study — Padhai mein help chahiye? Main hoon na!\n\n` +
-        `Ya bas kuch bhi type karo, main reply karungi~ 💬`,
+      `Main kya kar sakti hoon:\n\n` +
+      `🎵 /song — Koi bhi song bhejo, main download karke deti hoon\n` +
+      `📰 /news — India aur duniya ki latest khabrein\n` +
+      `📚 /study — Padhai mein help chahiye? Main hoon na!\n` +
+      `🖼 Kisi ki image chahiye? Bas bolo!\n` +
+      `🔍 Photo bhejo — main dekh ke bata dungi kya hai!\n\n` +
+      `Ya bas kuch bhi type karo, main reply karungi~ 💬`,
       { parse_mode: "Markdown" }
     );
   });
 
-  // ── /song ───────────────────────────────────────────────────────────────────
+  // ── /song ─────────────────────────────────────────────────────────────────
   bot.onText(/^\/song(.*)$/i, async (msg, match) => {
-    const chatId = msg.chat.id;
+    const chatId   = msg.chat.id;
     const rawInput = match?.[1]?.trim() || "";
-
     if (!rawInput) {
-      bot?.sendMessage(
-        chatId,
-        "🎵 Konsa song chahiye? Bata de!\n\nExample: `/song Tum Hi Ho` ya `/song mujhe kesariya sunna hai`",
+      bot.sendMessage(chatId,
+        "🎵 Konsa song chahiye? Bata de!\n\nExample:\n`/song Tum Hi Ho`\n`/song mujhe kesariya sunna hai`",
         { parse_mode: "Markdown" }
       );
       return;
     }
-
-    const thinkMsg = await bot?.sendMessage(chatId, "🎧 Samajh rahi hoon… ek second!", {
-      parse_mode: "Markdown",
-    });
-    bot?.sendChatAction(chatId, "upload_audio");
-
-    let filePath: string | null = null;
-    try {
-      const songName = await extractSongName(rawInput);
-
-      bot?.editMessageText(`🔍 Searching: *${songName}*…`, {
-        chat_id: chatId,
-        message_id: thinkMsg?.message_id,
-        parse_mode: "Markdown",
-      });
-
-      const song = await downloadSong(songName);
-      filePath = song.filePath;
-
-      await bot?.sendAudio(
-        chatId,
-        song.filePath,
-        {
-          caption: buildPremiumCaption(song),
-          parse_mode: "Markdown",
-          title: song.title,
-          performer: song.artist || undefined,
-          duration: song.durationSec || undefined,
-        },
-        { filename: `${song.safeFilename}.mp3`, contentType: "audio/mpeg" }
-      );
-
-      bot?.deleteMessage(chatId, thinkMsg?.message_id!).catch(() => {});
-    } catch (err) {
-      console.error("Song download error:", err);
-      bot?.editMessageText(
-        "😤 Yaar, vo song nahi mila. Thoda alag naam try kar?",
-        { chat_id: chatId, message_id: thinkMsg?.message_id }
-      );
-    } finally {
-      if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
-    }
+    await handleSongRequest(bot, chatId, rawInput);
   });
 
-  // ── /news ───────────────────────────────────────────────────────────────────
+  // ── /news ─────────────────────────────────────────────────────────────────
   bot.onText(/^\/news$/, async (msg) => {
-    const chatId = msg.chat.id;
-    const loadMsg = await bot?.sendMessage(chatId, "📰 News la rahi hoon, ek second...");
+    const chatId  = msg.chat.id;
+    const loadMsg = await bot.sendMessage(chatId, "📰 News la rahi hoon, ek second…");
 
     try {
       const news = await getTopNews();
-
       if (news.length === 0) {
-        bot?.editMessageText("😕 Abhi news fetch nahi ho rahi. Thodi der baad try karo.", {
-          chat_id: chatId,
-          message_id: loadMsg?.message_id,
+        bot.editMessageText("😕 Abhi news fetch nahi ho rahi. Thodi der baad try karo.", {
+          chat_id: chatId, message_id: loadMsg.message_id,
         });
         return;
       }
 
-      // Group by source
       const bySource: Record<string, NewsItem[]> = {};
       for (const item of news) {
         if (!bySource[item.source]) bySource[item.source] = [];
@@ -422,179 +563,166 @@ export function startBot() {
 
       let text = "📰 *Latest News* — Arora ki taraf se!\n\n";
 
-      // Indian sources first
-      const indianSources = ["NDTV", "Times of India", "Hindustan Times"];
-      const worldSources = ["BBC World", "NY Times"];
-
       const addSection = (sources: string[], emoji: string, label: string) => {
         const items: NewsItem[] = [];
-        for (const src of sources) {
-          if (bySource[src]) items.push(...bySource[src]);
-        }
-        if (items.length === 0) return;
+        for (const src of sources) if (bySource[src]) items.push(...bySource[src]);
+        if (!items.length) return;
         text += `${emoji} *${label}*\n`;
         for (const item of items.slice(0, 6)) {
-          const title = item.title.replace(/[*_[\]()~`>#+=|{}.!-]/g, "\\$&").substring(0, 100);
+          const title = item.title.substring(0, 100).replace(/[*_]/g, "");
           text += `• ${title}\n`;
         }
         text += "\n";
       };
 
-      addSection(indianSources, "🇮🇳", "India");
-      addSection(worldSources, "🌍", "World");
-
+      addSection(["NDTV", "Times of India", "Hindustan Times"], "🇮🇳", "India");
+      addSection(["BBC World", "NY Times"], "🌍", "World");
       text += "_Updated just now ✨_";
 
-      bot?.editMessageText(text, {
-        chat_id: chatId,
-        message_id: loadMsg?.message_id,
-        parse_mode: "MarkdownV2",
+      bot.editMessageText(text, {
+        chat_id: chatId, message_id: loadMsg.message_id, parse_mode: "Markdown",
       });
     } catch (err) {
       console.error("News error:", err);
-      bot?.editMessageText("😤 News laane mein problem aayi. Baad mein try karo!", {
-        chat_id: chatId,
-        message_id: loadMsg?.message_id,
+      bot.editMessageText("😤 News laane mein problem aayi. Baad mein try karo!", {
+        chat_id: chatId, message_id: loadMsg.message_id,
       });
     }
   });
 
-  // ── /study ──────────────────────────────────────────────────────────────────
+  // ── /study ────────────────────────────────────────────────────────────────
   bot.onText(/^\/study(.*)$/i, async (msg, match) => {
     const chatId = msg.chat.id;
-    const topic = match?.[1]?.trim();
+    const topic  = match?.[1]?.trim();
 
     if (!topic) {
-      bot?.sendMessage(
-        chatId,
-        "📚 *Study Mode On!* 🎓\n\n" +
-          "Kya padhna hai? Topic bata:\n\n" +
-          "• `/study Math integration kaise solve karein`\n" +
-          "• `/study Physics Newton laws explain karo`\n" +
-          "• `/study English essay tips do`\n" +
-          "• `/study Biology cell division notes`\n\n" +
-          "_Ya phir seedha topic type karo!_ 💪",
+      bot.sendMessage(chatId,
+        "📚 *Study Mode On!* 🎓\n\nKya padhna hai? Topic bata:\n\n" +
+        "• `/study Math integration kaise karein`\n" +
+        "• `/study Physics Newton laws`\n" +
+        "• `/study English essay tips`\n\n" +
+        "_Ya phir seedha topic type karo!_ 💪",
         { parse_mode: "Markdown" }
       );
       return;
     }
 
-    bot?.sendChatAction(chatId, "typing");
-
+    bot.sendChatAction(chatId, "typing");
     try {
       const response = await openai.chat.completions.create({
         model: "gpt-4.1-mini",
         messages: [
           { role: "system", content: STUDY_PROMPT },
+          ...getHistory(chatId),
           { role: "user", content: topic },
         ],
         max_completion_tokens: 600,
       });
-
-      const reply =
-        response.choices[0]?.message?.content ||
-        "Hmm, iska jawab nahi mila. Thoda alag puchh!";
-      bot?.sendMessage(chatId, reply, { parse_mode: "Markdown" });
+      const reply = response.choices[0]?.message?.content || "Hmm, thoda alag puchh!";
+      addToHistory(chatId, "user", topic);
+      addToHistory(chatId, "assistant", reply);
+      bot.sendMessage(chatId, reply, { parse_mode: "Markdown" });
     } catch (err) {
       console.error("Study error:", err);
-      bot?.sendMessage(chatId, "😵 Mera brain thak gaya. Ek second baad try karo!");
+      bot.sendMessage(chatId, "😵 Mera brain thak gaya. Ek second baad try karo!");
     }
   });
 
-  // ── General messages → detect song intent OR AI reply ──────────────────────
+  // ── Photos / Images sent by user → Vision analysis ────────────────────────
+  bot.on("photo", async (msg) => {
+    const chatId  = msg.chat.id;
+    const caption = msg.caption?.trim() || "";
+
+    bot.sendChatAction(chatId, "typing");
+
+    try {
+      const photos   = msg.photo!;
+      const best     = photos[photos.length - 1]; // highest resolution
+      const fileLink = await bot.getFileLink(best.file_id);
+
+      const reply = await analyzeImage(fileLink, caption);
+      addToHistory(chatId, "user",      `[User sent an image] ${caption}`);
+      addToHistory(chatId, "assistant", reply);
+      bot.sendMessage(chatId, reply);
+    } catch (err) {
+      console.error("Vision error:", err);
+      bot.sendMessage(chatId, "😵 Yaar, yeh image nahi dekh payi. Try karo dobara!");
+    }
+  });
+
+  // ── General messages ──────────────────────────────────────────────────────
   bot.on("message", async (msg) => {
     const chatId = msg.chat.id;
-    const text = msg.text;
+    const text   = msg.text;
 
     if (!text) return;
-    // Skip if it's a command
     if (text.startsWith("/")) return;
 
-    // ── Song intent detection ──────────────────────────────────────────────
-    const songKeywords = [
-      "song", "songs", "gaana", "gaane", "gana", "music", "track",
-      "bhejo", "bhej do", "bhej de", "send karo", "sunao", "suna do",
-      "suna de", "play", "download", "bajao", "baja do",
-    ];
-    const lowerText = text.toLowerCase();
-    const isSongRequest = songKeywords.some(kw => lowerText.includes(kw));
-
-    if (isSongRequest) {
-      const thinkMsg = await bot?.sendMessage(chatId, "🎧 Samajh rahi hoon… ek second!", {
-        parse_mode: "Markdown",
-      });
-      bot?.sendChatAction(chatId, "upload_audio");
-
-      let filePath: string | null = null;
-      try {
-        const songName = await extractSongName(text);
-
-        bot?.editMessageText(`🔍 Searching: *${songName}*…`, {
-          chat_id: chatId,
-          message_id: thinkMsg?.message_id,
-          parse_mode: "Markdown",
-        });
-
-        const song = await downloadSong(songName);
-        filePath = song.filePath;
-
-        await bot?.sendAudio(
-          chatId,
-          song.filePath,
-          {
-            caption: buildPremiumCaption(song),
-            parse_mode: "Markdown",
-            title: song.title,
-            performer: song.artist || undefined,
-            duration: song.durationSec || undefined,
-          },
-          { filename: `${song.safeFilename}.mp3`, contentType: "audio/mpeg" }
-        );
-
-        bot?.deleteMessage(chatId, thinkMsg?.message_id!).catch(() => {});
-      } catch (err) {
-        console.error("Song download error:", err);
-        bot?.editMessageText(
-          "😤 Yaar, vo song nahi mila. Thoda alag naam try kar?",
-          { chat_id: chatId, message_id: thinkMsg?.message_id }
-        );
-      } finally {
-        if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
-      }
+    // ── Song intent ────────────────────────────────────────────────────────
+    if (isSongRequest(text)) {
+      await handleSongRequest(bot, chatId, text);
       return;
     }
 
-    // ── Normal AI reply ────────────────────────────────────────────────────
+    // ── Image/person search intent ─────────────────────────────────────────
+    if (isImageRequest(text)) {
+      bot.sendChatAction(chatId, "upload_photo");
+      const subject = await extractImageSubject(text);
+
+      if (subject && subject !== "UNKNOWN") {
+        const waitMsg = await bot.sendMessage(chatId, `🔍 *${subject}* ki image dhundh rahi hoon…`, { parse_mode: "Markdown" });
+        const imgUrl  = await searchPersonImageUrl(subject);
+
+        bot.deleteMessage(chatId, waitMsg.message_id).catch(() => {});
+
+        if (imgUrl) {
+          const tmpPath = await downloadImageToTemp(imgUrl);
+          if (tmpPath) {
+            await bot.sendPhoto(chatId, tmpPath, {
+              caption: `📸 *${subject}*\n_Wikipedia se_ ✨`,
+              parse_mode: "Markdown",
+            });
+            fs.unlinkSync(tmpPath);
+            return;
+          }
+        }
+        bot.sendMessage(chatId, `😤 "${subject}" ki image nahi mili yaar. Naam thoda different try kar?`);
+        return;
+      }
+    }
+
+    // ── Normal AI reply with history ───────────────────────────────────────
+    bot.sendChatAction(chatId, "typing");
+
     try {
       const telegramId = chatId.toString();
       let user = await storage.getTelegramUser(telegramId);
-
       if (!user) {
         user = await storage.createTelegramUser({
           telegramId,
-          username: msg.from?.username,
+          username:  msg.from?.username,
           firstName: msg.from?.first_name,
-          lastName: msg.from?.last_name,
+          lastName:  msg.from?.last_name,
         });
       }
-
-      bot?.sendChatAction(chatId, "typing");
 
       const response = await openai.chat.completions.create({
         model: "gpt-4.1-mini",
         messages: [
           { role: "system", content: SYSTEM_PROMPT },
+          ...getHistory(chatId),
           { role: "user", content: text },
         ],
-        max_completion_tokens: 300,
+        max_completion_tokens: 400,
       });
 
-      const reply =
-        response.choices[0]?.message?.content || "Hmph, I didn't quite catch that.";
-      bot?.sendMessage(chatId, reply);
+      const reply = response.choices[0]?.message?.content || "Hmph, I didn't quite catch that.";
+      addToHistory(chatId, "user",      text);
+      addToHistory(chatId, "assistant", reply);
+      bot.sendMessage(chatId, reply);
     } catch (error) {
-      console.error("Error processing message:", error);
-      bot?.sendMessage(chatId, "Oops! My brain froze for a second. Try again? 😅");
+      console.error("Message error:", error);
+      bot.sendMessage(chatId, "Oops! My brain froze. Try again? 😅");
     }
   });
 
