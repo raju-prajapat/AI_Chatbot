@@ -217,7 +217,7 @@ export default function Home() {
                   shadow-lg hover:shadow-xl hover:scale-105 transition-all duration-300
                 "
               >
-                <MessageCircleHeart className="w-7 h-7" />
+                <MessageCircle className="w-7 h-7" />
                 Launch Telegram Bot
               </a>
             </motion.div>
