@@ -7,6 +7,9 @@ import path from "path";
 import os from "os";
 import { execSync } from "child_process";
 import { XMLParser } from "fast-xml-parser";
+import { db } from "./db";
+import { telegramMessages } from "@shared/schema";
+import { seedDefaultSettings, getAllSettings } from "./adminRoutes";
 
 // ─── OpenAI ──────────────────────────────────────────────────────────────────
 
@@ -30,6 +33,53 @@ const STUDY_PROMPT = `You are Arora, a smart and slightly sassy AI study assista
 - Give clear, structured answers. Use bullet points and examples where helpful.
 - Use emojis occasionally to keep it fun.`;
 
+// ─── Dynamic Settings Cache ───────────────────────────────────────────────────
+
+interface BotConfig {
+  systemPrompt:    string;
+  studyPrompt:     string;
+  maxTokens:       number;
+  featureSong:     boolean;
+  featureNews:     boolean;
+  featureStudy:    boolean;
+  featureImage:    boolean;
+  featureVision:   boolean;
+}
+
+let _settingsCache: BotConfig | null = null;
+let _settingsFetchedAt = 0;
+const SETTINGS_TTL = 30_000; // refresh every 30 seconds
+
+async function getBotConfig(): Promise<BotConfig> {
+  if (_settingsCache && Date.now() - _settingsFetchedAt < SETTINGS_TTL) {
+    return _settingsCache;
+  }
+  try {
+    const s = await getAllSettings();
+    _settingsCache = {
+      systemPrompt:  s.system_prompt  || SYSTEM_PROMPT,
+      studyPrompt:   s.study_prompt   || STUDY_PROMPT,
+      maxTokens:     parseInt(s.max_tokens || "400") || 400,
+      featureSong:   s.feature_song   !== "false",
+      featureNews:   s.feature_news   !== "false",
+      featureStudy:  s.feature_study  !== "false",
+      featureImage:  s.feature_image  !== "false",
+      featureVision: s.feature_vision !== "false",
+    };
+    _settingsFetchedAt = Date.now();
+  } catch {
+    // Keep existing cache or use defaults
+    if (!_settingsCache) {
+      _settingsCache = {
+        systemPrompt: SYSTEM_PROMPT, studyPrompt: STUDY_PROMPT,
+        maxTokens: 400, featureSong: true, featureNews: true,
+        featureStudy: true, featureImage: true, featureVision: true,
+      };
+    }
+  }
+  return _settingsCache;
+}
+
 // ─── Chat History (in-memory per user) ───────────────────────────────────────
 
 type ChatMsg = { role: "user" | "assistant"; content: string };
@@ -45,6 +95,19 @@ function addToHistory(chatId: number, role: "user" | "assistant", content: strin
 
 function getHistory(chatId: number): ChatMsg[] {
   return chatHistory.get(chatId) || [];
+}
+
+// ─── Persist message to DB (fire-and-forget) ─────────────────────────────────
+
+function saveMsg(
+  telegramId: number | string,
+  role: "user" | "assistant",
+  content: string,
+  messageType: string = "text"
+) {
+  db.insert(telegramMessages)
+    .values({ telegramId: String(telegramId), role, content, messageType })
+    .catch(err => console.error("[DB] saveMsg error:", err));
 }
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
@@ -492,12 +555,15 @@ async function handleSongRequest(bot: TelegramBot, chatId: number, rawInput: str
 
 // ─── Bot Setup ────────────────────────────────────────────────────────────────
 
-export function startBot() {
+export async function startBot() {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) {
     console.warn("TELEGRAM_BOT_TOKEN is not set. Telegram bot will not start.");
     return;
   }
+
+  // Seed default bot settings in DB (no-op if already seeded)
+  await seedDefaultSettings().catch(err => console.error("[DB] seedDefaultSettings error:", err));
 
   const bot = new TelegramBot(token, { polling: true });
   console.log("Telegram bot started!");
@@ -530,6 +596,11 @@ export function startBot() {
   // ── /song ─────────────────────────────────────────────────────────────────
   bot.onText(/^\/song(.*)$/i, async (msg, match) => {
     const chatId   = msg.chat.id;
+    const cfg      = await getBotConfig();
+    if (!cfg.featureSong) {
+      bot.sendMessage(chatId, "🎵 Song feature abhi disable hai. Admin se contact karo!");
+      return;
+    }
     const rawInput = match?.[1]?.trim() || "";
     if (!rawInput) {
       bot.sendMessage(chatId,
@@ -538,12 +609,19 @@ export function startBot() {
       );
       return;
     }
+    saveMsg(chatId, "user", `/song ${rawInput}`, "song");
     await handleSongRequest(bot, chatId, rawInput);
   });
 
   // ── /news ─────────────────────────────────────────────────────────────────
   bot.onText(/^\/news$/, async (msg) => {
     const chatId  = msg.chat.id;
+    const cfg     = await getBotConfig();
+    if (!cfg.featureNews) {
+      bot.sendMessage(chatId, "📰 News feature abhi disable hai.");
+      return;
+    }
+    saveMsg(chatId, "user", "/news", "news");
     const loadMsg = await bot.sendMessage(chatId, "📰 News la rahi hoon, ek second…");
 
     try {
@@ -582,6 +660,7 @@ export function startBot() {
       bot.editMessageText(text, {
         chat_id: chatId, message_id: loadMsg.message_id, parse_mode: "Markdown",
       });
+      saveMsg(chatId, "assistant", text.substring(0, 500) + "…", "news");
     } catch (err) {
       console.error("News error:", err);
       bot.editMessageText("😤 News laane mein problem aayi. Baad mein try karo!", {
@@ -593,7 +672,12 @@ export function startBot() {
   // ── /study ────────────────────────────────────────────────────────────────
   bot.onText(/^\/study(.*)$/i, async (msg, match) => {
     const chatId = msg.chat.id;
-    const topic  = match?.[1]?.trim();
+    const cfg    = await getBotConfig();
+    if (!cfg.featureStudy) {
+      bot.sendMessage(chatId, "📚 Study mode abhi disable hai.");
+      return;
+    }
+    const topic = match?.[1]?.trim();
 
     if (!topic) {
       bot.sendMessage(chatId,
@@ -608,11 +692,12 @@ export function startBot() {
     }
 
     bot.sendChatAction(chatId, "typing");
+    saveMsg(chatId, "user", `/study ${topic}`, "study");
     try {
       const response = await openai.chat.completions.create({
         model: "gpt-4.1-mini",
         messages: [
-          { role: "system", content: STUDY_PROMPT },
+          { role: "system", content: cfg.studyPrompt },
           ...getHistory(chatId),
           { role: "user", content: topic },
         ],
@@ -621,6 +706,7 @@ export function startBot() {
       const reply = response.choices[0]?.message?.content || "Hmm, thoda alag puchh!";
       addToHistory(chatId, "user", topic);
       addToHistory(chatId, "assistant", reply);
+      saveMsg(chatId, "assistant", reply, "study");
       bot.sendMessage(chatId, reply, { parse_mode: "Markdown" });
     } catch (err) {
       console.error("Study error:", err);
@@ -632,8 +718,14 @@ export function startBot() {
   bot.on("photo", async (msg) => {
     const chatId  = msg.chat.id;
     const caption = msg.caption?.trim() || "";
+    const cfg     = await getBotConfig();
+    if (!cfg.featureVision) {
+      bot.sendMessage(chatId, "📷 Photo analysis abhi disable hai.");
+      return;
+    }
 
     bot.sendChatAction(chatId, "typing");
+    saveMsg(chatId, "user", `[Photo sent] ${caption || "(no caption)"}`, "photo");
 
     try {
       const photos   = msg.photo!;
@@ -643,6 +735,7 @@ export function startBot() {
       const reply = await analyzeImage(fileLink, caption);
       addToHistory(chatId, "user",      `[User sent an image] ${caption}`);
       addToHistory(chatId, "assistant", reply);
+      saveMsg(chatId, "assistant", reply, "photo");
       bot.sendMessage(chatId, reply);
     } catch (err) {
       console.error("Vision error:", err);
@@ -658,18 +751,35 @@ export function startBot() {
     if (!text) return;
     if (text.startsWith("/")) return;
 
+    const cfg = await getBotConfig();
+
+    // ── Ensure user exists in DB ───────────────────────────────────────────
+    const telegramId = chatId.toString();
+    storage.getTelegramUser(telegramId).then(async u => {
+      if (!u) {
+        storage.createTelegramUser({
+          telegramId,
+          username:  msg.from?.username,
+          firstName: msg.from?.first_name,
+          lastName:  msg.from?.last_name,
+        }).catch(() => {});
+      }
+    }).catch(() => {});
+
     // ── Song intent ────────────────────────────────────────────────────────
-    if (isSongRequest(text)) {
+    if (cfg.featureSong && isSongRequest(text)) {
+      saveMsg(chatId, "user", text, "song");
       await handleSongRequest(bot, chatId, text);
       return;
     }
 
     // ── Image/person search intent ─────────────────────────────────────────
-    if (isImageRequest(text)) {
+    if (cfg.featureImage && isImageRequest(text)) {
       bot.sendChatAction(chatId, "upload_photo");
       const subject = await extractImageSubject(text);
 
       if (subject && subject !== "UNKNOWN") {
+        saveMsg(chatId, "user", text, "image");
         const waitMsg = await bot.sendMessage(chatId, `🔍 *${subject}* ki image dhundh rahi hoon…`, { parse_mode: "Markdown" });
         const imgUrl  = await searchPersonImageUrl(subject);
 
@@ -682,6 +792,7 @@ export function startBot() {
               caption: `📸 *${subject}*\n_Wikipedia se_ ✨`,
               parse_mode: "Markdown",
             });
+            saveMsg(chatId, "assistant", `[Sent image of ${subject}]`, "image");
             fs.unlinkSync(tmpPath);
             return;
           }
@@ -693,32 +804,23 @@ export function startBot() {
 
     // ── Normal AI reply with history ───────────────────────────────────────
     bot.sendChatAction(chatId, "typing");
+    saveMsg(chatId, "user", text, "text");
 
     try {
-      const telegramId = chatId.toString();
-      let user = await storage.getTelegramUser(telegramId);
-      if (!user) {
-        user = await storage.createTelegramUser({
-          telegramId,
-          username:  msg.from?.username,
-          firstName: msg.from?.first_name,
-          lastName:  msg.from?.last_name,
-        });
-      }
-
       const response = await openai.chat.completions.create({
         model: "gpt-4.1-mini",
         messages: [
-          { role: "system", content: SYSTEM_PROMPT },
+          { role: "system", content: cfg.systemPrompt },
           ...getHistory(chatId),
           { role: "user", content: text },
         ],
-        max_completion_tokens: 400,
+        max_completion_tokens: cfg.maxTokens,
       });
 
       const reply = response.choices[0]?.message?.content || "Hmph, I didn't quite catch that.";
       addToHistory(chatId, "user",      text);
       addToHistory(chatId, "assistant", reply);
+      saveMsg(chatId, "assistant", reply, "text");
       bot.sendMessage(chatId, reply);
     } catch (error) {
       console.error("Message error:", error);
