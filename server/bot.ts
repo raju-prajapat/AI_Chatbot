@@ -555,6 +555,18 @@ async function handleSongRequest(bot: TelegramBot, chatId: number, rawInput: str
 
 // ─── Bot Setup ────────────────────────────────────────────────────────────────
 
+let currentHandlers: Promise<any>[] | null = null;
+
+function trackedHandler(fn: (...args: any[]) => any) {
+  return (...args: any[]) => {
+    const result = fn(...args);
+    if (result && typeof result.then === "function" && currentHandlers) {
+      currentHandlers.push(Promise.resolve(result).catch(err => console.error("[bot handler]", err)));
+    }
+    return result;
+  };
+}
+
 async function registerBotHandlers(bot: TelegramBot) {
 
   bot.setMyCommands([
@@ -562,7 +574,25 @@ async function registerBotHandlers(bot: TelegramBot) {
     { command: "song",  description: "🎵 Koi bhi song mangao" },
     { command: "news",  description: "📰 Latest Indian & World news" },
     { command: "study", description: "📚 Study help & notes" },
-  ]);
+  ]).catch(() => {});
+
+  const origOn = bot.on.bind(bot);
+  const origOnText = bot.onText.bind(bot);
+  (bot as any).on = (event: string, listener: (...args: any[]) => any) =>
+    origOn(event as any, trackedHandler(listener) as any);
+  (bot as any).onText = (regex: RegExp, listener: (...args: any[]) => any) =>
+    origOnText(regex, trackedHandler(listener) as any);
+
+  for (const method of ["sendMessage", "sendPhoto", "sendAudio", "sendChatAction", "editMessageText", "deleteMessage", "getFileLink"] as const) {
+    const orig = (bot as any)[method].bind(bot);
+    (bot as any)[method] = (...args: any[]) => {
+      const result = orig(...args);
+      if (result && typeof result.then === "function" && currentHandlers) {
+        currentHandlers.push(Promise.resolve(result).catch(err => console.error(`[bot ${method}]`, err)));
+      }
+      return result;
+    };
+  }
 
   // ── /start ────────────────────────────────────────────────────────────────
   bot.onText(/^\/start$/, (msg) => {
@@ -853,8 +883,19 @@ export async function getWebhookBot(): Promise<TelegramBot> {
 
 export async function processWebhookUpdate(update: any): Promise<void> {
   const bot = await getWebhookBot();
-  // node-telegram-bot-api's processUpdate handles the update through registered handlers
-  await (bot as any).processUpdate(update);
+  const pending: Promise<any>[] = [];
+  currentHandlers = pending;
+  try {
+    await (bot as any).processUpdate(update);
+    let processed = 0;
+    while (processed < pending.length) {
+      const batch = pending.slice(processed);
+      processed = pending.length;
+      await Promise.allSettled(batch);
+    }
+  } finally {
+    currentHandlers = null;
+  }
 }
 
 export async function registerTelegramWebhook(publicUrl: string): Promise<any> {

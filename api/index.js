@@ -984,13 +984,38 @@ async function handleSongRequest(bot, chatId, rawInput) {
     if (imgPath && fs.existsSync(imgPath)) fs.unlinkSync(imgPath);
   }
 }
+var currentHandlers = null;
+function trackedHandler(fn) {
+  return (...args) => {
+    const result = fn(...args);
+    if (result && typeof result.then === "function" && currentHandlers) {
+      currentHandlers.push(Promise.resolve(result).catch((err) => console.error("[bot handler]", err)));
+    }
+    return result;
+  };
+}
 async function registerBotHandlers(bot) {
   bot.setMyCommands([
     { command: "start", description: "\u{1F44B} Arora se milo!" },
     { command: "song", description: "\u{1F3B5} Koi bhi song mangao" },
     { command: "news", description: "\u{1F4F0} Latest Indian & World news" },
     { command: "study", description: "\u{1F4DA} Study help & notes" }
-  ]);
+  ]).catch(() => {
+  });
+  const origOn = bot.on.bind(bot);
+  const origOnText = bot.onText.bind(bot);
+  bot.on = (event, listener) => origOn(event, trackedHandler(listener));
+  bot.onText = (regex, listener) => origOnText(regex, trackedHandler(listener));
+  for (const method of ["sendMessage", "sendPhoto", "sendAudio", "sendChatAction", "editMessageText", "deleteMessage", "getFileLink"]) {
+    const orig = bot[method].bind(bot);
+    bot[method] = (...args) => {
+      const result = orig(...args);
+      if (result && typeof result.then === "function" && currentHandlers) {
+        currentHandlers.push(Promise.resolve(result).catch((err) => console.error(`[bot ${method}]`, err)));
+      }
+      return result;
+    };
+  }
   bot.onText(/^\/start$/, (msg) => {
     const name = msg.from?.first_name || "dost";
     chatHistory.delete(msg.chat.id);
@@ -1245,7 +1270,19 @@ async function getWebhookBot() {
 }
 async function processWebhookUpdate(update) {
   const bot = await getWebhookBot();
-  await bot.processUpdate(update);
+  const pending = [];
+  currentHandlers = pending;
+  try {
+    await bot.processUpdate(update);
+    let processed = 0;
+    while (processed < pending.length) {
+      const batch = pending.slice(processed);
+      processed = pending.length;
+      await Promise.allSettled(batch);
+    }
+  } finally {
+    currentHandlers = null;
+  }
 }
 async function registerTelegramWebhook(publicUrl) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
