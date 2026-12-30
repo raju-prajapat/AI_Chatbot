@@ -255,6 +255,7 @@ import os from "os";
 import { execSync } from "child_process";
 import { XMLParser } from "fast-xml-parser";
 import { extractText } from "unpdf";
+import { eq as eq4, desc as desc3 } from "drizzle-orm";
 
 // server/adminRoutes.ts
 import { eq as eq3, desc as desc2, sql as sql2, and, gte } from "drizzle-orm";
@@ -583,19 +584,31 @@ async function getBotConfig() {
   }
   return _settingsCache;
 }
+var currentHandlers = null;
 var chatHistory = /* @__PURE__ */ new Map();
-var MAX_HISTORY = 20;
+var MAX_HISTORY = 40;
+var DB_HISTORY_FETCH = 60;
 function addToHistory(chatId, role, content) {
   if (!chatHistory.has(chatId)) chatHistory.set(chatId, []);
   const hist = chatHistory.get(chatId);
   hist.push({ role, content });
   if (hist.length > MAX_HISTORY) hist.splice(0, hist.length - MAX_HISTORY);
 }
-function getHistory(chatId) {
-  return chatHistory.get(chatId) || [];
+async function getHistory(chatId) {
+  try {
+    const rows = await db.select({ role: telegramMessages.role, content: telegramMessages.content, messageType: telegramMessages.messageType }).from(telegramMessages).where(eq4(telegramMessages.telegramId, String(chatId))).orderBy(desc3(telegramMessages.id)).limit(DB_HISTORY_FETCH);
+    const filtered = rows.reverse().filter((r) => (r.role === "user" || r.role === "assistant") && r.messageType !== "news" && r.messageType !== "song").map((r) => ({ role: r.role, content: r.content })).slice(-MAX_HISTORY);
+    chatHistory.set(chatId, filtered);
+    return filtered;
+  } catch (err) {
+    console.error("[DB] getHistory error:", err);
+    return chatHistory.get(chatId) || [];
+  }
 }
 function saveMsg(telegramId, role, content, messageType = "text") {
-  db.insert(telegramMessages).values({ telegramId: String(telegramId), role, content, messageType }).catch((err) => console.error("[DB] saveMsg error:", err));
+  const promise = db.insert(telegramMessages).values({ telegramId: String(telegramId), role, content, messageType }).catch((err) => console.error("[DB] saveMsg error:", err));
+  if (currentHandlers) currentHandlers.push(promise);
+  return promise;
 }
 var xmlParser = new XMLParser({ ignoreAttributes: false });
 function getFfmpegPath() {
@@ -1020,7 +1033,6 @@ async function handleSongRequest(bot, chatId, rawInput) {
     if (imgPath && fs.existsSync(imgPath)) fs.unlinkSync(imgPath);
   }
 }
-var currentHandlers = null;
 function trackedHandler(fn) {
   return (...args) => {
     const result = fn(...args);
@@ -1054,7 +1066,6 @@ async function registerBotHandlers(bot) {
   }
   bot.onText(/^\/start$/, (msg) => {
     const name = msg.from?.first_name || "dost";
-    chatHistory.delete(msg.chat.id);
     bot.sendMessage(
       msg.chat.id,
       `Hey *${name}*! \u{1F44B} Main hoon *Arora* \u2014 PIHU ne bade pyaar se banai ek cute (aur thodi attitude wali \u{1F60F}) AI girl!
@@ -1168,7 +1179,7 @@ Ya bas kuch bhi type karo, main reply karungi~ \u{1F4AC}`,
         model: "gpt-4.1-mini",
         messages: [
           { role: "system", content: cfg.studyPrompt },
-          ...getHistory(chatId),
+          ...await getHistory(chatId),
           { role: "user", content: topic }
         ],
         max_completion_tokens: 600
@@ -1258,13 +1269,13 @@ _Wikipedia se_ \u2728`,
       }
     }
     bot.sendChatAction(chatId, "typing");
-    saveMsg(chatId, "user", text3, "text");
+    await saveMsg(chatId, "user", text3, "text");
     try {
       const response = await openai2.chat.completions.create({
         model: "gpt-4.1-mini",
         messages: [
           { role: "system", content: cfg.systemPrompt },
-          ...getHistory(chatId),
+          ...await getHistory(chatId),
           { role: "user", content: text3 }
         ],
         max_completion_tokens: cfg.maxTokens

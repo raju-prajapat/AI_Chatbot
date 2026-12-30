@@ -8,6 +8,7 @@ import os from "os";
 import { execSync } from "child_process";
 import { XMLParser } from "fast-xml-parser";
 import { extractText } from "unpdf";
+import { eq, desc } from "drizzle-orm";
 import { db } from "./db";
 import { telegramMessages } from "@shared/schema";
 import { seedDefaultSettings, getAllSettings } from "./adminRoutes";
@@ -87,8 +88,10 @@ async function getBotConfig(): Promise<BotConfig> {
 // ─── Chat History (in-memory per user) ───────────────────────────────────────
 
 type ChatMsg = { role: "user" | "assistant"; content: string };
+let currentHandlers: Promise<any>[] | null = null;
 const chatHistory = new Map<number, ChatMsg[]>();
-const MAX_HISTORY = 20; // messages (10 pairs)
+const MAX_HISTORY = 40; // messages (20 pairs) loaded into context
+const DB_HISTORY_FETCH = 60;
 
 function addToHistory(chatId: number, role: "user" | "assistant", content: string) {
   if (!chatHistory.has(chatId)) chatHistory.set(chatId, []);
@@ -97,8 +100,25 @@ function addToHistory(chatId: number, role: "user" | "assistant", content: strin
   if (hist.length > MAX_HISTORY) hist.splice(0, hist.length - MAX_HISTORY);
 }
 
-function getHistory(chatId: number): ChatMsg[] {
-  return chatHistory.get(chatId) || [];
+async function getHistory(chatId: number): Promise<ChatMsg[]> {
+  try {
+    const rows = await db
+      .select({ role: telegramMessages.role, content: telegramMessages.content, messageType: telegramMessages.messageType })
+      .from(telegramMessages)
+      .where(eq(telegramMessages.telegramId, String(chatId)))
+      .orderBy(desc(telegramMessages.id))
+      .limit(DB_HISTORY_FETCH);
+    const filtered = rows
+      .reverse()
+      .filter(r => (r.role === "user" || r.role === "assistant") && r.messageType !== "news" && r.messageType !== "song")
+      .map(r => ({ role: r.role as "user" | "assistant", content: r.content }))
+      .slice(-MAX_HISTORY);
+    chatHistory.set(chatId, filtered);
+    return filtered;
+  } catch (err) {
+    console.error("[DB] getHistory error:", err);
+    return chatHistory.get(chatId) || [];
+  }
 }
 
 // ─── Persist message to DB (fire-and-forget) ─────────────────────────────────
@@ -109,9 +129,11 @@ function saveMsg(
   content: string,
   messageType: string = "text"
 ) {
-  db.insert(telegramMessages)
+  const promise = db.insert(telegramMessages)
     .values({ telegramId: String(telegramId), role, content, messageType })
     .catch(err => console.error("[DB] saveMsg error:", err));
+  if (currentHandlers) currentHandlers.push(promise);
+  return promise;
 }
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
@@ -588,8 +610,6 @@ async function handleSongRequest(bot: TelegramBot, chatId: number, rawInput: str
 
 // ─── Bot Setup ────────────────────────────────────────────────────────────────
 
-let currentHandlers: Promise<any>[] | null = null;
-
 function trackedHandler(fn: (...args: any[]) => any) {
   return (...args: any[]) => {
     const result = fn(...args);
@@ -630,7 +650,6 @@ async function registerBotHandlers(bot: TelegramBot) {
   // ── /start ────────────────────────────────────────────────────────────────
   bot.onText(/^\/start$/, (msg) => {
     const name = msg.from?.first_name || "dost";
-    chatHistory.delete(msg.chat.id); // fresh start
     bot.sendMessage(
       msg.chat.id,
       `Hey *${name}*! 👋 Main hoon *Arora* — PIHU ne bade pyaar se banai ek cute (aur thodi attitude wali 😏) AI girl!\n\n` +
@@ -751,7 +770,7 @@ async function registerBotHandlers(bot: TelegramBot) {
         model: "gpt-4.1-mini",
         messages: [
           { role: "system", content: cfg.studyPrompt },
-          ...getHistory(chatId),
+          ...(await getHistory(chatId)),
           { role: "user", content: topic },
         ],
         max_completion_tokens: 600,
@@ -857,14 +876,14 @@ async function registerBotHandlers(bot: TelegramBot) {
 
     // ── Normal AI reply with history ───────────────────────────────────────
     bot.sendChatAction(chatId, "typing");
-    saveMsg(chatId, "user", text, "text");
+    await saveMsg(chatId, "user", text, "text");
 
     try {
       const response = await openai.chat.completions.create({
         model: "gpt-4.1-mini",
         messages: [
           { role: "system", content: cfg.systemPrompt },
-          ...getHistory(chatId),
+          ...(await getHistory(chatId)),
           { role: "user", content: text },
         ],
         max_completion_tokens: cfg.maxTokens,
