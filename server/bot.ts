@@ -555,18 +555,7 @@ async function handleSongRequest(bot: TelegramBot, chatId: number, rawInput: str
 
 // ─── Bot Setup ────────────────────────────────────────────────────────────────
 
-export async function startBot() {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  if (!token) {
-    console.warn("TELEGRAM_BOT_TOKEN is not set. Telegram bot will not start.");
-    return;
-  }
-
-  // Seed default bot settings in DB (no-op if already seeded)
-  await seedDefaultSettings().catch(err => console.error("[DB] seedDefaultSettings error:", err));
-
-  const bot = new TelegramBot(token, { polling: true });
-  console.log("Telegram bot started!");
+async function registerBotHandlers(bot: TelegramBot) {
 
   bot.setMyCommands([
     { command: "start", description: "👋 Arora se milo!" },
@@ -831,4 +820,51 @@ export async function startBot() {
   bot.on("polling_error", (error) => {
     console.error("Telegram polling error:", error);
   });
+}
+
+// ─── Polling mode (local / Replit / VPS) ─────────────────────────────────────
+
+export async function startBot() {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) {
+    console.warn("TELEGRAM_BOT_TOKEN is not set. Telegram bot will not start.");
+    return;
+  }
+  await seedDefaultSettings().catch(err => console.error("[DB] seedDefaultSettings error:", err));
+  const bot = new TelegramBot(token, { polling: true });
+  await registerBotHandlers(bot);
+  console.log("Telegram bot started!");
+}
+
+// ─── Webhook mode (Vercel / serverless) ──────────────────────────────────────
+
+let _webhookBot: TelegramBot | null = null;
+
+export async function getWebhookBot(): Promise<TelegramBot> {
+  if (_webhookBot) return _webhookBot;
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) throw new Error("TELEGRAM_BOT_TOKEN is not set");
+  await seedDefaultSettings().catch(err => console.error("[DB] seedDefaultSettings error:", err));
+  const bot = new TelegramBot(token);
+  await registerBotHandlers(bot);
+  _webhookBot = bot;
+  return bot;
+}
+
+export async function processWebhookUpdate(update: any): Promise<void> {
+  const bot = await getWebhookBot();
+  // node-telegram-bot-api's processUpdate handles the update through registered handlers
+  await (bot as any).processUpdate(update);
+}
+
+export async function registerTelegramWebhook(publicUrl: string): Promise<any> {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) throw new Error("TELEGRAM_BOT_TOKEN is not set");
+  const url = `${publicUrl.replace(/\/$/, "")}/api/telegram`;
+  const res = await fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url, allowed_updates: ["message", "edited_message"] }),
+  });
+  return res.json();
 }

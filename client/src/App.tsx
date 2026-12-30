@@ -10,8 +10,8 @@ import Admin from "@/pages/Admin";
 function Router() {
   return (
     <Switch>
-      <Route path="/" component={Home} />
-      <Route path="/admin" component={Admin} />
+      <Route path="/" component={Admin} />
+      <Route path="/home" component={Home} />
       <Route component={NotFound} />
     </Switch>
   );

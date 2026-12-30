@@ -45,7 +45,7 @@ export default function Home() {
               </h1>
               
               <p className="text-lg lg:text-xl text-muted-foreground mb-8 max-w-xl mx-auto lg:mx-0 leading-relaxed">
-                Meet <span className="font-bold text-pink-500">Arora</span>. She's smart, helpful with studies, and isn't afraid to give you a cute attitude. Created by Raju to be the perfect companion.
+                Meet <span className="font-bold text-pink-500">Arora</span>. She's smart, helpful with studies, and isn't afraid to give you a cute attitude. Created by PIHU with lots of love 💕
               </p>
               
               <div className="flex flex-col sm:flex-row items-center justify-center lg:justify-start gap-4">
@@ -163,7 +163,7 @@ export default function Home() {
               delay={0.3}
             />
             <FeatureCard
-              title="Created by Raju"
+              title="Created by PIHU 💕"
               description="Lovingly crafted with a unique personality prompt that makes her feel alive."
               icon={Bot}
               color="from-purple-400 to-indigo-400"
@@ -236,7 +236,7 @@ export default function Home() {
           </div>
           
           <p className="text-gray-500 font-medium">
-            Made with <Heart className="w-4 h-4 text-red-400 inline mx-1 fill-current" /> by <span className="text-pink-600 font-bold">Raju</span>
+            Made with <Heart className="w-4 h-4 text-red-400 inline mx-1 fill-current" /> by <span className="text-pink-600 font-bold">PIHU</span>
           </p>
           
           <div className="flex gap-6 text-gray-400">

@@ -285,6 +285,30 @@ export function registerAdminRoutes(app: Express) {
     }
   });
 
+  // ── GET /api/admin/botinfo ───────────────────────────────────────────────
+  app.get("/api/admin/botinfo", authMiddleware, async (_req, res) => {
+    try {
+      const token = process.env.TELEGRAM_BOT_TOKEN;
+      if (!token) return res.json({ username: null, firstName: null, id: null });
+      const r = await fetch(`https://api.telegram.org/bot${token}/getMe`, {
+        signal: AbortSignal.timeout(6000),
+      });
+      const data = await r.json() as any;
+      if (data.ok) {
+        return res.json({
+          id:        data.result.id,
+          username:  data.result.username,
+          firstName: data.result.first_name,
+          link:      `https://t.me/${data.result.username}`,
+        });
+      }
+      return res.json({ username: null, firstName: null, id: null, link: null });
+    } catch (err) {
+      console.error("[ADMIN] botinfo error:", err);
+      return res.json({ username: null, firstName: null, id: null, link: null });
+    }
+  });
+
   // ── GET /api/admin/activity ──────────────────────────────────────────────
   app.get("/api/admin/activity", authMiddleware, async (_req, res) => {
     try {
