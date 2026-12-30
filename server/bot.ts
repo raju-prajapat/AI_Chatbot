@@ -7,6 +7,7 @@ import path from "path";
 import os from "os";
 import { execSync } from "child_process";
 import { XMLParser } from "fast-xml-parser";
+import { extractText } from "unpdf";
 import { db } from "./db";
 import { telegramMessages } from "@shared/schema";
 import { seedDefaultSettings, getAllSettings } from "./adminRoutes";
@@ -44,6 +45,7 @@ interface BotConfig {
   featureStudy:    boolean;
   featureImage:    boolean;
   featureVision:   boolean;
+  featurePdf:      boolean;
 }
 
 let _settingsCache: BotConfig | null = null;
@@ -65,6 +67,7 @@ async function getBotConfig(): Promise<BotConfig> {
       featureStudy:  s.feature_study  !== "false",
       featureImage:  s.feature_image  !== "false",
       featureVision: s.feature_vision !== "false",
+      featurePdf:    s.feature_pdf    !== "false",
     };
     _settingsFetchedAt = Date.now();
   } catch {
@@ -74,6 +77,7 @@ async function getBotConfig(): Promise<BotConfig> {
         systemPrompt: SYSTEM_PROMPT, studyPrompt: STUDY_PROMPT,
         maxTokens: 400, featureSong: true, featureNews: true,
         featureStudy: true, featureImage: true, featureVision: true,
+        featurePdf: true,
       };
     }
   }
@@ -420,6 +424,35 @@ async function searchPersonImageUrl(name: string): Promise<string | null> {
   return null;
 }
 
+// ─── PDF Reading ─────────────────────────────────────────────────────────────
+
+async function analyzePdf(fileLink: string, fileName: string, userQuestion: string, systemPrompt: string): Promise<string> {
+  const res = await fetch(fileLink, { signal: AbortSignal.timeout(20000) });
+  if (!res.ok) throw new Error(`PDF download failed: ${res.status}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.length > 15 * 1024 * 1024) {
+    return "😤 Ye PDF thoda bada hai (15MB se upar). Chhota version bhejo na!";
+  }
+  const { totalPages, text } = await extractText(bytes, { mergePages: true });
+  const clean = (Array.isArray(text) ? text.join("\n") : String(text || "")).trim();
+  if (!clean) {
+    return "📄 Is PDF mein text nahi mila — lagta hai scanned image hai. Arora abhi sirf text wale PDF padh sakti hai 😅";
+  }
+  const pagesNote = totalPages ? `(Total pages: ${totalPages})` : "";
+  const truncated = clean.length > 28000 ? clean.slice(0, 28000) + "\n...[truncated]" : clean;
+  const question = userQuestion || "Is PDF ka summary batao — key points, topics aur important details.";
+
+  const response = await openai.chat.completions.create({
+    model: "gpt-4.1-mini",
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: `📄 PDF: ${fileName} ${pagesNote}\n\n--- PDF TEXT ---\n${truncated}\n--- END ---\n\nUser ka sawaal: ${question}` },
+    ],
+    max_completion_tokens: 900,
+  });
+  return response.choices[0]?.message?.content || "Hmm, ye PDF samajh nahi aa payi 😅";
+}
+
 // ─── Image Analysis (OpenAI Vision) ──────────────────────────────────────────
 
 async function analyzeImage(imageUrl: string, userQuestion: string): Promise<string> {
@@ -583,7 +616,7 @@ async function registerBotHandlers(bot: TelegramBot) {
   (bot as any).onText = (regex: RegExp, listener: (...args: any[]) => any) =>
     origOnText(regex, trackedHandler(listener) as any);
 
-  for (const method of ["sendMessage", "sendPhoto", "sendAudio", "sendChatAction", "editMessageText", "deleteMessage", "getFileLink"] as const) {
+  for (const method of ["sendMessage", "sendPhoto", "sendAudio", "sendDocument", "sendChatAction", "editMessageText", "deleteMessage", "getFileLink"] as const) {
     const orig = (bot as any)[method].bind(bot);
     (bot as any)[method] = (...args: any[]) => {
       const result = orig(...args);
@@ -606,7 +639,8 @@ async function registerBotHandlers(bot: TelegramBot) {
       `📰 /news — India aur duniya ki latest khabrein\n` +
       `📚 /study — Padhai mein help chahiye? Main hoon na!\n` +
       `🖼 Kisi ki image chahiye? Bas bolo!\n` +
-      `🔍 Photo bhejo — main dekh ke bata dungi kya hai!\n\n` +
+      `🔍 Photo bhejo — main dekh ke bata dungi kya hai!\n` +
+      `📄 PDF bhejo — main padh ke summary/sawaal ka jawab dungi!\n\n` +
       `Ya bas kuch bhi type karo, main reply karungi~ 💬`,
       { parse_mode: "Markdown" }
     );
@@ -844,6 +878,39 @@ async function registerBotHandlers(bot: TelegramBot) {
     } catch (error) {
       console.error("Message error:", error);
       bot.sendMessage(chatId, "Oops! My brain froze. Try again? 😅");
+    }
+  });
+
+  // ── PDF / Documents ───────────────────────────────────────────────────────
+  bot.on("document", async (msg) => {
+    const chatId  = msg.chat.id;
+    const doc     = msg.document;
+    const caption = msg.caption?.trim() || "";
+    if (!doc) return;
+    const isPdf = doc.mime_type === "application/pdf" || (doc.file_name || "").toLowerCase().endsWith(".pdf");
+    if (!isPdf) {
+      bot.sendMessage(chatId, "📎 Arora abhi sirf *PDF* padh sakti hai 😊 Doosre files ke liye thoda wait karo!");
+      return;
+    }
+    const cfg = await getBotConfig();
+    if (!cfg.featurePdf) {
+      bot.sendMessage(chatId, "📄 PDF reading abhi disable hai. Admin se contact karo!");
+      return;
+    }
+
+    bot.sendChatAction(chatId, "typing");
+    saveMsg(chatId, "user", `[PDF: ${doc.file_name || "document.pdf"}] ${caption || "(no question)"}`, "pdf");
+
+    try {
+      const fileLink = await bot.getFileLink(doc.file_id);
+      const reply = await analyzePdf(fileLink, doc.file_name || "document.pdf", caption, cfg.systemPrompt);
+      addToHistory(chatId, "user",      `[User sent PDF: ${doc.file_name}] ${caption}`);
+      addToHistory(chatId, "assistant", reply);
+      saveMsg(chatId, "assistant", reply, "pdf");
+      bot.sendMessage(chatId, reply);
+    } catch (err) {
+      console.error("PDF error:", err);
+      bot.sendMessage(chatId, "😵 Ye PDF padhne mein problem aa gayi. Dobara try karo ya chhota PDF bhejo!");
     }
   });
 

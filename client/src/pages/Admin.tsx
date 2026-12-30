@@ -4,7 +4,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 interface Stats { totalUsers:number; totalMessages:number; todayMessages:number; songsSent:number; activeToday:number; }
 interface User  { id:number; telegramId:string; username:string|null; firstName:string|null; lastName:string|null; createdAt:string; msgCount:number; lastMsg:string|null; lastText:string|null; }
 interface Message { id:number; telegramId:string; role:"user"|"assistant"; content:string; messageType:string; createdAt:string; }
-interface Settings { system_prompt:string; study_prompt:string; feature_song:string; feature_news:string; feature_study:string; feature_image:string; feature_vision:string; max_tokens:string; bot_name:string; creator_name:string; tone:string; }
+interface Settings { system_prompt:string; study_prompt:string; feature_song:string; feature_news:string; feature_study:string; feature_image:string; feature_vision:string; feature_pdf:string; max_tokens:string; bot_name:string; creator_name:string; tone:string; }
 type View = "dashboard"|"chats"|"behaviour"|"security";
 
 /* ─── API ───────────────────────────────────────────────────────────────── */
@@ -379,6 +379,7 @@ function Behaviour({token}:{token:string}){
     ["feature_study","📚","Study Mode","/study command"],
     ["feature_image","🔍","Image Search","Find person/place photos"],
     ["feature_vision","📷","Vision / Photo AI","Analyze photos users send"],
+    ["feature_pdf","📄","PDF Reader","Read & summarize PDFs users send"],
   ];
 
   if(!s) return(

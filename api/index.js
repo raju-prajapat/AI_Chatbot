@@ -254,6 +254,7 @@ import path from "path";
 import os from "os";
 import { execSync } from "child_process";
 import { XMLParser } from "fast-xml-parser";
+import { extractText } from "unpdf";
 
 // server/adminRoutes.ts
 import { eq as eq3, desc as desc2, sql as sql2, and, gte } from "drizzle-orm";
@@ -308,6 +309,7 @@ var DEFAULT_SETTINGS = {
   feature_study: "true",
   feature_image: "true",
   feature_vision: "true",
+  feature_pdf: "true",
   max_tokens: "400",
   bot_name: "Arora",
   creator_name: "PIHU",
@@ -456,6 +458,7 @@ function registerAdminRoutes(app2) {
         "feature_study",
         "feature_image",
         "feature_vision",
+        "feature_pdf",
         "max_tokens",
         "bot_name",
         "creator_name",
@@ -559,7 +562,8 @@ async function getBotConfig() {
       featureNews: s.feature_news !== "false",
       featureStudy: s.feature_study !== "false",
       featureImage: s.feature_image !== "false",
-      featureVision: s.feature_vision !== "false"
+      featureVision: s.feature_vision !== "false",
+      featurePdf: s.feature_pdf !== "false"
     };
     _settingsFetchedAt = Date.now();
   } catch {
@@ -572,7 +576,8 @@ async function getBotConfig() {
         featureNews: true,
         featureStudy: true,
         featureImage: true,
-        featureVision: true
+        featureVision: true,
+        featurePdf: true
       };
     }
   }
@@ -854,6 +859,37 @@ async function searchPersonImageUrl(name) {
   }
   return null;
 }
+async function analyzePdf(fileLink, fileName, userQuestion, systemPrompt) {
+  const res = await fetch(fileLink, { signal: AbortSignal.timeout(2e4) });
+  if (!res.ok) throw new Error(`PDF download failed: ${res.status}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.length > 15 * 1024 * 1024) {
+    return "\u{1F624} Ye PDF thoda bada hai (15MB se upar). Chhota version bhejo na!";
+  }
+  const { totalPages, text: text3 } = await extractText(bytes, { mergePages: true });
+  const clean = (Array.isArray(text3) ? text3.join("\n") : String(text3 || "")).trim();
+  if (!clean) {
+    return "\u{1F4C4} Is PDF mein text nahi mila \u2014 lagta hai scanned image hai. Arora abhi sirf text wale PDF padh sakti hai \u{1F605}";
+  }
+  const pagesNote = totalPages ? `(Total pages: ${totalPages})` : "";
+  const truncated = clean.length > 28e3 ? clean.slice(0, 28e3) + "\n...[truncated]" : clean;
+  const question = userQuestion || "Is PDF ka summary batao \u2014 key points, topics aur important details.";
+  const response = await openai2.chat.completions.create({
+    model: "gpt-4.1-mini",
+    messages: [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: `\u{1F4C4} PDF: ${fileName} ${pagesNote}
+
+--- PDF TEXT ---
+${truncated}
+--- END ---
+
+User ka sawaal: ${question}` }
+    ],
+    max_completion_tokens: 900
+  });
+  return response.choices[0]?.message?.content || "Hmm, ye PDF samajh nahi aa payi \u{1F605}";
+}
 async function analyzeImage(imageUrl, userQuestion) {
   const res = await openai2.chat.completions.create({
     model: "gpt-4.1-mini",
@@ -1006,7 +1042,7 @@ async function registerBotHandlers(bot) {
   const origOnText = bot.onText.bind(bot);
   bot.on = (event, listener) => origOn(event, trackedHandler(listener));
   bot.onText = (regex, listener) => origOnText(regex, trackedHandler(listener));
-  for (const method of ["sendMessage", "sendPhoto", "sendAudio", "sendChatAction", "editMessageText", "deleteMessage", "getFileLink"]) {
+  for (const method of ["sendMessage", "sendPhoto", "sendAudio", "sendDocument", "sendChatAction", "editMessageText", "deleteMessage", "getFileLink"]) {
     const orig = bot[method].bind(bot);
     bot[method] = (...args) => {
       const result = orig(...args);
@@ -1030,6 +1066,7 @@ Main kya kar sakti hoon:
 \u{1F4DA} /study \u2014 Padhai mein help chahiye? Main hoon na!
 \u{1F5BC} Kisi ki image chahiye? Bas bolo!
 \u{1F50D} Photo bhejo \u2014 main dekh ke bata dungi kya hai!
+\u{1F4C4} PDF bhejo \u2014 main padh ke summary/sawaal ka jawab dungi!
 
 Ya bas kuch bhi type karo, main reply karungi~ \u{1F4AC}`,
       { parse_mode: "Markdown" }
@@ -1240,6 +1277,35 @@ _Wikipedia se_ \u2728`,
     } catch (error) {
       console.error("Message error:", error);
       bot.sendMessage(chatId, "Oops! My brain froze. Try again? \u{1F605}");
+    }
+  });
+  bot.on("document", async (msg) => {
+    const chatId = msg.chat.id;
+    const doc = msg.document;
+    const caption = msg.caption?.trim() || "";
+    if (!doc) return;
+    const isPdf = doc.mime_type === "application/pdf" || (doc.file_name || "").toLowerCase().endsWith(".pdf");
+    if (!isPdf) {
+      bot.sendMessage(chatId, "\u{1F4CE} Arora abhi sirf *PDF* padh sakti hai \u{1F60A} Doosre files ke liye thoda wait karo!");
+      return;
+    }
+    const cfg = await getBotConfig();
+    if (!cfg.featurePdf) {
+      bot.sendMessage(chatId, "\u{1F4C4} PDF reading abhi disable hai. Admin se contact karo!");
+      return;
+    }
+    bot.sendChatAction(chatId, "typing");
+    saveMsg(chatId, "user", `[PDF: ${doc.file_name || "document.pdf"}] ${caption || "(no question)"}`, "pdf");
+    try {
+      const fileLink = await bot.getFileLink(doc.file_id);
+      const reply = await analyzePdf(fileLink, doc.file_name || "document.pdf", caption, cfg.systemPrompt);
+      addToHistory(chatId, "user", `[User sent PDF: ${doc.file_name}] ${caption}`);
+      addToHistory(chatId, "assistant", reply);
+      saveMsg(chatId, "assistant", reply, "pdf");
+      bot.sendMessage(chatId, reply);
+    } catch (err) {
+      console.error("PDF error:", err);
+      bot.sendMessage(chatId, "\u{1F635} Ye PDF padhne mein problem aa gayi. Dobara try karo ya chhota PDF bhejo!");
     }
   });
   bot.on("polling_error", (error) => {

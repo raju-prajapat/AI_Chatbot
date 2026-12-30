@@ -60,6 +60,7 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   feature_study:   "true",
   feature_image:   "true",
   feature_vision:  "true",
+  feature_pdf:     "true",
   max_tokens:      "400",
   bot_name:        "Arora",
   creator_name:    "PIHU",
@@ -248,7 +249,7 @@ export function registerAdminRoutes(app: Express) {
       // Validate allowed keys
       const allowedKeys = new Set([
         "system_prompt", "study_prompt", "feature_song", "feature_news",
-        "feature_study", "feature_image", "feature_vision", "max_tokens",
+        "feature_study", "feature_image", "feature_vision", "feature_pdf", "max_tokens",
         "bot_name", "creator_name", "tone",
       ]);
 
