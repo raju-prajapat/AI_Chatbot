@@ -1338,6 +1338,9 @@ async function registerRoutes(httpServer, app2) {
 
 // server/vercelHandler.ts
 import { createServer } from "http";
+process.on("unhandledRejection", (err) => {
+  console.error("Unhandled rejection:", err);
+});
 var app = express();
 app.use(
   express.json({
