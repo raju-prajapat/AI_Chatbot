@@ -1,14 +1,14 @@
 {
   "version": 2,
   "installCommand": "npm install",
-  "buildCommand": "npm run client:build",
+  "buildCommand": "npm run client:build && npm run bundle:server",
   "outputDirectory": "dist/public",
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/index" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
   ],
   "functions": {
-    "api/index.ts": {
+    "api/index.js": {
       "maxDuration": 60
     }
   }

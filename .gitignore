@@ -9,3 +9,4 @@ vite.config.ts.*
 pg-server.mjs
 watchdog.sh
 start.sh
+api/index.js
