@@ -5,7 +5,6 @@ import youtubeDl from "youtube-dl-exec";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { execSync } from "child_process";
 import { XMLParser } from "fast-xml-parser";
 import { extractText } from "unpdf";
 import { eq, desc } from "drizzle-orm";
@@ -19,6 +18,34 @@ const openai = new OpenAI({
   apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
   baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
 });
+
+const CHAT_MODELS = [
+  "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "recursive/flint-v1.1:free",
+  "openrouter/free",
+  "gpt-4.1-mini",
+];
+
+type ChatCompletionParams = Omit<OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming, "model">;
+
+async function chatCompletion(params: ChatCompletionParams) {
+  let lastErr: any;
+  for (const model of CHAT_MODELS) {
+    try {
+      const res = await openai.chat.completions.create({ ...params, model } as any);
+      const content = res.choices?.[0]?.message?.content?.trim();
+      if (content) return res;
+      console.warn(`[AI] model ${model} returned empty content, trying next`);
+    } catch (err: any) {
+      lastErr = err;
+      const status = err?.status;
+      if (status !== 402 && status !== 429 && status !== 404 && status !== 503) throw err;
+      console.warn(`[AI] model ${model} failed (${status}), trying next`);
+    }
+  }
+  if (lastErr) throw lastErr;
+  throw new Error("All AI models returned empty responses");
+}
 
 // ─── Prompts ─────────────────────────────────────────────────────────────────
 
@@ -140,11 +167,7 @@ function saveMsg(
 
 const xmlParser = new XMLParser({ ignoreAttributes: false });
 
-function getFfmpegPath(): string {
-  try { return execSync("which ffmpeg").toString().trim(); }
-  catch { return "ffmpeg"; }
-}
-const FFMPEG_PATH = getFfmpegPath();
+const FFMPEG_PATH = "ffmpeg";
 
 function sanitizeFilename(name: string): string {
   return name.replace(/[<>:"/\\|?*\u0000-\u001F]/g, "").replace(/\s+/g, " ").trim().substring(0, 80);
@@ -213,8 +236,7 @@ async function fetchLyrics(title: string, artist: string): Promise<string> {
 
   // 2. OpenAI — works for Hindi/Punjabi/any language
   try {
-    const res = await openai.chat.completions.create({
-      model: "gpt-4.1-mini",
+    const res = await chatCompletion({
       messages: [
         {
           role: "system",
@@ -238,8 +260,7 @@ async function fetchLyrics(title: string, artist: string): Promise<string> {
 
 async function parseYouTubeMeta(rawTitle: string, uploader: string): Promise<{ title: string; artist: string }> {
   try {
-    const res = await openai.chat.completions.create({
-      model: "gpt-4.1-mini",
+    const res = await chatCompletion({
       messages: [
         {
           role: "system",
@@ -275,8 +296,7 @@ interface SongResult {
 }
 
 async function extractSongName(userMessage: string): Promise<string> {
-  const res = await openai.chat.completions.create({
-    model: "gpt-4.1-mini",
+  const res = await chatCompletion({
     messages: [
       {
         role: "system",
@@ -464,8 +484,7 @@ async function analyzePdf(fileLink: string, fileName: string, userQuestion: stri
   const truncated = clean.length > 28000 ? clean.slice(0, 28000) + "\n...[truncated]" : clean;
   const question = userQuestion || "Is PDF ka summary batao — key points, topics aur important details.";
 
-  const response = await openai.chat.completions.create({
-    model: "gpt-4.1-mini",
+  const response = await chatCompletion({
     messages: [
       { role: "system", content: systemPrompt },
       { role: "user", content: `📄 PDF: ${fileName} ${pagesNote}\n\n--- PDF TEXT ---\n${truncated}\n--- END ---\n\nUser ka sawaal: ${question}` },
@@ -478,8 +497,7 @@ async function analyzePdf(fileLink: string, fileName: string, userQuestion: stri
 // ─── Image Analysis (OpenAI Vision) ──────────────────────────────────────────
 
 async function analyzeImage(imageUrl: string, userQuestion: string): Promise<string> {
-  const res = await openai.chat.completions.create({
-    model: "gpt-4.1-mini",
+  const res = await chatCompletion({
     messages: [
       {
         role: "user",
@@ -526,8 +544,7 @@ function isImageRequest(text: string): boolean {
 
 // Extract person/subject name from image request using AI
 async function extractImageSubject(text: string): Promise<string> {
-  const res = await openai.chat.completions.create({
-    model: "gpt-4.1-mini",
+  const res = await chatCompletion({
     messages: [
       {
         role: "system",
@@ -766,9 +783,8 @@ async function registerBotHandlers(bot: TelegramBot) {
     bot.sendChatAction(chatId, "typing");
     saveMsg(chatId, "user", `/study ${topic}`, "study");
     try {
-      const response = await openai.chat.completions.create({
-        model: "gpt-4.1-mini",
-        messages: [
+      const response = await chatCompletion({
+          messages: [
           { role: "system", content: cfg.studyPrompt },
           ...(await getHistory(chatId)),
           { role: "user", content: topic },
@@ -879,9 +895,8 @@ async function registerBotHandlers(bot: TelegramBot) {
     await saveMsg(chatId, "user", text, "text");
 
     try {
-      const response = await openai.chat.completions.create({
-        model: "gpt-4.1-mini",
-        messages: [
+      const response = await chatCompletion({
+          messages: [
           { role: "system", content: cfg.systemPrompt },
           ...(await getHistory(chatId)),
           { role: "user", content: text },

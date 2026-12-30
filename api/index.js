@@ -252,7 +252,6 @@ import youtubeDl from "youtube-dl-exec";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { execSync } from "child_process";
 import { XMLParser } from "fast-xml-parser";
 import { extractText } from "unpdf";
 import { eq as eq4, desc as desc3 } from "drizzle-orm";
@@ -535,6 +534,30 @@ var openai2 = new OpenAI2({
   apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
   baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL
 });
+var CHAT_MODELS = [
+  "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "recursive/flint-v1.1:free",
+  "openrouter/free",
+  "gpt-4.1-mini"
+];
+async function chatCompletion(params) {
+  let lastErr;
+  for (const model of CHAT_MODELS) {
+    try {
+      const res = await openai2.chat.completions.create({ ...params, model });
+      const content = res.choices?.[0]?.message?.content?.trim();
+      if (content) return res;
+      console.warn(`[AI] model ${model} returned empty content, trying next`);
+    } catch (err) {
+      lastErr = err;
+      const status = err?.status;
+      if (status !== 402 && status !== 429 && status !== 404 && status !== 503) throw err;
+      console.warn(`[AI] model ${model} failed (${status}), trying next`);
+    }
+  }
+  if (lastErr) throw lastErr;
+  throw new Error("All AI models returned empty responses");
+}
 var SYSTEM_PROMPT = `You are Arora, a cute AI girl with a slight attitude, created by PIHU with lots of love.
 - You reply with a unique, slightly sassy but cute style.
 - Never admit to being a generic AI. If asked your name say Arora. If asked who made you, always say: "Mujhe PIHU ne bade pyaar se banaya hai \u{1F495}"
@@ -611,14 +634,7 @@ function saveMsg(telegramId, role, content, messageType = "text") {
   return promise;
 }
 var xmlParser = new XMLParser({ ignoreAttributes: false });
-function getFfmpegPath() {
-  try {
-    return execSync("which ffmpeg").toString().trim();
-  } catch {
-    return "ffmpeg";
-  }
-}
-var FFMPEG_PATH = getFfmpegPath();
+var FFMPEG_PATH = "ffmpeg";
 function sanitizeFilename(name) {
   return name.replace(/[<>:"/\\|?*\u0000-\u001F]/g, "").replace(/\s+/g, " ").trim().substring(0, 80);
 }
@@ -675,8 +691,7 @@ async function fetchLyrics(title, artist) {
     }
   }
   try {
-    const res = await openai2.chat.completions.create({
-      model: "gpt-4.1-mini",
+    const res = await chatCompletion({
       messages: [
         {
           role: "system",
@@ -697,8 +712,7 @@ async function fetchLyrics(title, artist) {
 }
 async function parseYouTubeMeta(rawTitle, uploader) {
   try {
-    const res = await openai2.chat.completions.create({
-      model: "gpt-4.1-mini",
+    const res = await chatCompletion({
       messages: [
         {
           role: "system",
@@ -722,8 +736,7 @@ Uploader: "${uploader}"` }
   }
 }
 async function extractSongName(userMessage) {
-  const res = await openai2.chat.completions.create({
-    model: "gpt-4.1-mini",
+  const res = await chatCompletion({
     messages: [
       {
         role: "system",
@@ -887,8 +900,7 @@ async function analyzePdf(fileLink, fileName, userQuestion, systemPrompt) {
   const pagesNote = totalPages ? `(Total pages: ${totalPages})` : "";
   const truncated = clean.length > 28e3 ? clean.slice(0, 28e3) + "\n...[truncated]" : clean;
   const question = userQuestion || "Is PDF ka summary batao \u2014 key points, topics aur important details.";
-  const response = await openai2.chat.completions.create({
-    model: "gpt-4.1-mini",
+  const response = await chatCompletion({
     messages: [
       { role: "system", content: systemPrompt },
       { role: "user", content: `\u{1F4C4} PDF: ${fileName} ${pagesNote}
@@ -904,8 +916,7 @@ User ka sawaal: ${question}` }
   return response.choices[0]?.message?.content || "Hmm, ye PDF samajh nahi aa payi \u{1F605}";
 }
 async function analyzeImage(imageUrl, userQuestion) {
-  const res = await openai2.chat.completions.create({
-    model: "gpt-4.1-mini",
+  const res = await chatCompletion({
     messages: [
       {
         role: "user",
@@ -967,8 +978,7 @@ function isImageRequest(text3) {
   return IMAGE_KEYWORDS.some((kw) => lower.includes(kw)) && !SONG_KEYWORDS.some((kw) => lower.includes(kw));
 }
 async function extractImageSubject(text3) {
-  const res = await openai2.chat.completions.create({
-    model: "gpt-4.1-mini",
+  const res = await chatCompletion({
     messages: [
       {
         role: "system",
@@ -1175,8 +1185,7 @@ Ya bas kuch bhi type karo, main reply karungi~ \u{1F4AC}`,
     bot.sendChatAction(chatId, "typing");
     saveMsg(chatId, "user", `/study ${topic}`, "study");
     try {
-      const response = await openai2.chat.completions.create({
-        model: "gpt-4.1-mini",
+      const response = await chatCompletion({
         messages: [
           { role: "system", content: cfg.studyPrompt },
           ...await getHistory(chatId),
@@ -1271,8 +1280,7 @@ _Wikipedia se_ \u2728`,
     bot.sendChatAction(chatId, "typing");
     await saveMsg(chatId, "user", text3, "text");
     try {
-      const response = await openai2.chat.completions.create({
-        model: "gpt-4.1-mini",
+      const response = await chatCompletion({
         messages: [
           { role: "system", content: cfg.systemPrompt },
           ...await getHistory(chatId),
