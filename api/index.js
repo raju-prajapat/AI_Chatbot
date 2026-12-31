@@ -1626,9 +1626,9 @@ function buildAudioCandidates(mediaUrl) {
   const candidates = [];
   if (suffixMatch) {
     const base = suffixMatch[1];
+    candidates.push({ url: `${base}_96.mp4`, quality: "96 kbps AAC" });
     candidates.push({ url: `${base}_160.mp4`, quality: "160 kbps AAC" });
     candidates.push({ url: `${base}_320.mp4`, quality: "320 kbps AAC" });
-    candidates.push({ url: `${base}_96.mp4`, quality: "96 kbps AAC" });
   }
   candidates.push({ url: mediaUrl, quality: "Audio" });
   return candidates.filter(
@@ -1659,7 +1659,7 @@ async function downloadAudioToFile(candidates, basePath) {
       const extension = /mpeg|mp3/.test(contentType) || /\.mp3(?:\?|$)/i.test(candidate.url) ? ".mp3" : ".m4a";
       const filePath = `${basePath}${extension}`;
       fs.writeFileSync(filePath, buffer);
-      return { filePath, quality: candidate.quality };
+      return { filePath, quality: candidate.quality, url: candidate.url };
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
       console.warn("Song audio candidate error:", err?.message || err);
@@ -1680,10 +1680,48 @@ async function searchJioSaavn(query) {
     (item) => item && typeof item === "object" && (item.type === "song" || item.more_info?.encrypted_media_url)
   );
 }
+function normalizeSongText(value) {
+  return decodeSaavnText(value).toLowerCase().replace(/\([^)]*\)|\[[^\]]*\]/g, " ").replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+}
+var BAD_SONG_VARIANT = /\b(?:karaoke|instrumental|tribute|ringtone|hardstyle|remix|mashup|lo-?fi|slowed|reverb|cover|sped\s*up)\b/g;
+function pickBestSongResult(results, query) {
+  const queryLower = query.toLowerCase();
+  const queryNorm = normalizeSongText(query);
+  const queryTokens = queryNorm.split(" ").filter((t) => t.length > 1);
+  let best = results[0];
+  let bestScore = -Infinity;
+  results.forEach((item, index) => {
+    const rawTitle = decodeSaavnText(item.title || "");
+    const titleNorm = normalizeSongText(rawTitle);
+    const album = decodeSaavnText(item.more_info?.album || item.album || "");
+    const artist = pickSongArtist(item.more_info || {});
+    const haystack = `${rawTitle} ${album} ${artist}`.toLowerCase();
+    const duration = Number(item.more_info?.duration) || 0;
+    let score = 50 - index;
+    const variants = haystack.match(BAD_SONG_VARIANT) || [];
+    for (const variant of variants) {
+      const compact = variant.replace(/[^a-z]/g, "");
+      if (!queryLower.includes(variant) && !queryLower.includes(compact)) score -= 40;
+    }
+    if (duration > 0 && duration < 60 && !/ringtone/i.test(queryLower)) score -= 30;
+    if (queryNorm && titleNorm === queryNorm) score += 30;
+    else if (queryNorm && titleNorm.startsWith(queryNorm)) score += 15;
+    if (queryTokens.length) {
+      const titleTokens = new Set(titleNorm.split(" "));
+      const matched = queryTokens.filter((t) => titleTokens.has(t)).length;
+      score += matched / queryTokens.length * 10;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = item;
+    }
+  });
+  return best;
+}
 async function downloadSong(songName) {
   const results = await searchJioSaavn(songName);
   if (results.length === 0) throw new Error("Song not found");
-  const picked = results.find((item) => !/karaoke|instrumental/i.test(String(item.title || ""))) || results[0];
+  const picked = pickBestSongResult(results, songName);
   const info = picked.more_info || {};
   const encryptedMediaUrl = typeof info.encrypted_media_url === "string" ? info.encrypted_media_url : "";
   if (!encryptedMediaUrl) throw new Error("Song stream unavailable");
@@ -1699,8 +1737,8 @@ async function downloadSong(songName) {
     os.tmpdir(),
     `arora_song_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
   );
-  const { filePath, quality } = await downloadAudioToFile(buildAudioCandidates(mediaUrl), basePath);
-  return { filePath, title, artist, durationSec, durationFmt, lyrics: "", safeFilename, imageUrl, quality };
+  const { filePath, quality, url: audioUrl } = await downloadAudioToFile(buildAudioCandidates(mediaUrl), basePath);
+  return { filePath, title, artist, durationSec, durationFmt, lyrics: "", safeFilename, imageUrl, audioUrl, quality };
 }
 function escapeLegacyMarkdown(text3) {
   return String(text3 || "").replace(/([_*`\[])/g, "\\$1");
@@ -1744,12 +1782,20 @@ var MUSIC_IMAGES = [
 function getRandomMusicImage() {
   return MUSIC_IMAGES[Math.floor(Math.random() * MUSIC_IMAGES.length)];
 }
+function toSongThumbnailUrl(imageUrl) {
+  const normalized = String(imageUrl || "").trim();
+  if (!/\.(?:jpe?g)(?:\?.*)?$/i.test(normalized)) return void 0;
+  return normalized.replace(/-(?:50|150|250|500)x(?:50|150|250|500)(\.(?:jpe?g))(?:\?.*)?$/i, "-250x250$1");
+}
 async function downloadImageToTemp(url) {
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(1e4) });
     if (!res.ok) return null;
     const buffer = Buffer.from(await res.arrayBuffer());
-    const tmpPath = path.join(os.tmpdir(), `arora_img_${Date.now()}.jpg`);
+    if (buffer.length === 0) return null;
+    const mime = (res.headers.get("content-type") || "").toLowerCase();
+    const ext = mime.includes("png") ? ".png" : mime.includes("webp") ? ".webp" : mime.includes("gif") ? ".gif" : ".jpg";
+    const tmpPath = path.join(os.tmpdir(), `arora_img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${ext}`);
     fs.writeFileSync(tmpPath, buffer);
     return tmpPath;
   } catch {
@@ -1875,7 +1921,7 @@ async function handleSongRequest(bot, chatId, rawInput) {
   bot.sendChatAction(chatId, "upload_audio").catch(() => {
   });
   let filePath = null;
-  let imgPath = null;
+  let thumbPath = null;
   try {
     const songQuery = extractSongQuery(rawInput);
     await bot.editMessageText(`\u{1F50D} Searching: ${songQuery}\u2026`, {
@@ -1884,32 +1930,75 @@ async function handleSongRequest(bot, chatId, rawInput) {
     });
     const song = await downloadSong(songQuery);
     filePath = song.filePath;
-    imgPath = await downloadImageToTemp(song.imageUrl || getRandomMusicImage());
-    if (!imgPath && song.imageUrl) imgPath = await downloadImageToTemp(getRandomMusicImage());
+    const artUrl = song.imageUrl || getRandomMusicImage();
+    const thumbUrl = toSongThumbnailUrl(artUrl);
+    if (thumbUrl) thumbPath = await downloadImageToTemp(thumbUrl);
     await bot.deleteMessage(chatId, thinkMsg.message_id).catch(() => {
     });
     thinkMsgId = null;
-    if (imgPath) {
-      const photoCaption = `\u{1F3B5} *${escapeLegacyMarkdown(song.title)}*${song.artist ? ` \u2014 ${escapeLegacyMarkdown(song.artist)}` : ""}`;
+    const isMp3 = song.filePath.toLowerCase().endsWith(".mp3");
+    const audioOptions = {
+      caption: buildAudioCaption(song),
+      parse_mode: "Markdown",
+      title: song.title,
+      performer: song.artist || void 0,
+      duration: song.durationSec || void 0,
+      reply_markup: {
+        inline_keyboard: [[{ text: "\u25B6\uFE0F Direct Play / Download", url: song.audioUrl }]]
+      }
+    };
+    if (thumbPath) audioOptions.thumbnail = thumbPath;
+    try {
+      await bot.sendAudio(
+        chatId,
+        song.filePath,
+        audioOptions,
+        { filename: `${song.safeFilename}${isMp3 ? ".mp3" : ".m4a"}`, contentType: isMp3 ? "audio/mpeg" : "audio/mp4" }
+      );
+    } catch (audioErr) {
+      console.warn("Song audio send failed:", audioErr?.message || audioErr);
+      await bot.sendMessage(
+        chatId,
+        `\u{1F3B5} ${song.title}${song.artist ? ` \u2014 ${song.artist}` : ""}
+
+Audio Telegram par upload nahi hua. Direct link se suno/download karo:
+${song.audioUrl}`
+      ).catch(() => {
+      });
+      return;
+    }
+    if (/^https?:\/\//i.test(artUrl)) {
+      const photoOptions = {
+        caption: `\u{1F3B5} *${escapeLegacyMarkdown(song.title)}*${song.artist ? ` \u2014 ${escapeLegacyMarkdown(song.artist)}` : ""}`,
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [[{ text: "\u{1F5BC} Open Image", url: artUrl }]] }
+      };
+      let artSent = false;
       try {
-        await bot.sendPhoto(chatId, imgPath, { caption: photoCaption, parse_mode: "Markdown" });
-      } catch (photoErr) {
-        console.warn("Song art send failed:", photoErr?.message || photoErr);
+        await bot.sendPhoto(chatId, artUrl, photoOptions);
+        artSent = true;
+      } catch (urlPhotoErr) {
+        console.warn("Song art URL send failed, uploading locally:", urlPhotoErr?.message || urlPhotoErr);
+      }
+      if (!artSent) {
+        const artPath = await downloadImageToTemp(artUrl);
+        if (artPath) {
+          try {
+            await bot.sendPhoto(chatId, artPath, photoOptions);
+            artSent = true;
+          } catch (uploadPhotoErr) {
+            console.warn("Song art send failed:", uploadPhotoErr?.message || uploadPhotoErr);
+          } finally {
+            if (fs.existsSync(artPath)) fs.unlinkSync(artPath);
+          }
+        }
+      }
+      if (!artSent) {
+        await bot.sendMessage(chatId, `\u{1F5BC} Album art yahan hai:
+${artUrl}`).catch(() => {
+        });
       }
     }
-    const isMp3 = song.filePath.toLowerCase().endsWith(".mp3");
-    await bot.sendAudio(
-      chatId,
-      song.filePath,
-      {
-        caption: buildAudioCaption(song),
-        parse_mode: "Markdown",
-        title: song.title,
-        performer: song.artist || void 0,
-        duration: song.durationSec || void 0
-      },
-      { filename: `${song.safeFilename}${isMp3 ? ".mp3" : ".m4a"}`, contentType: isMp3 ? "audio/mpeg" : "audio/mp4" }
-    );
     bot.sendChatAction(chatId, "typing").catch(() => {
     });
     try {
@@ -1937,7 +2026,7 @@ async function handleSongRequest(bot, chatId, rawInput) {
     }
   } finally {
     if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
-    if (imgPath && fs.existsSync(imgPath)) fs.unlinkSync(imgPath);
+    if (thumbPath && fs.existsSync(thumbPath)) fs.unlinkSync(thumbPath);
   }
 }
 function trackedHandler(fn) {
@@ -2213,17 +2302,41 @@ Ya bas kuch bhi type karo, main reply karungi~ \u{1F4AC}`,
         bot.deleteMessage(chatId, waitMsg.message_id).catch(() => {
         });
         if (imgUrl) {
-          const tmpPath = await downloadImageToTemp(imgUrl);
-          if (tmpPath) {
-            await bot.sendPhoto(chatId, tmpPath, {
-              caption: `\u{1F4F8} *${subject}*
+          const photoOptions = {
+            caption: `\u{1F4F8} *${escapeLegacyMarkdown(subject)}*
 _Wikipedia se_ \u2728`,
-              parse_mode: "Markdown"
-            });
+            parse_mode: "Markdown",
+            reply_markup: { inline_keyboard: [[{ text: "\u{1F5BC} Open Image", url: imgUrl }]] }
+          };
+          let sent = false;
+          try {
+            await bot.sendPhoto(chatId, imgUrl, photoOptions);
+            sent = true;
+          } catch (urlPhotoErr) {
+            console.warn("Image URL send failed, uploading locally:", urlPhotoErr?.message || urlPhotoErr);
+          }
+          if (!sent) {
+            const tmpPath = await downloadImageToTemp(imgUrl);
+            if (tmpPath) {
+              try {
+                await bot.sendPhoto(chatId, tmpPath, photoOptions);
+                sent = true;
+              } catch (uploadPhotoErr) {
+                console.warn("Image upload send failed:", uploadPhotoErr?.message || uploadPhotoErr);
+              } finally {
+                if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+              }
+            }
+          }
+          if (sent) {
             saveMsg(chatId, "assistant", `[Sent image of ${subject}]`, "image");
-            fs.unlinkSync(tmpPath);
             return;
           }
+          await bot.sendMessage(chatId, `\u{1F4F8} ${subject} ki image yahan hai:
+${imgUrl}`).catch(() => {
+          });
+          saveMsg(chatId, "assistant", `[Sent image of ${subject}]`, "image");
+          return;
         }
         bot.sendMessage(chatId, `\u{1F624} "${subject}" ki image nahi mili yaar. Naam thoda different try kar?`);
         return;
