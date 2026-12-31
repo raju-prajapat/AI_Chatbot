@@ -1321,13 +1321,14 @@ function checkDeterministicPatterns(text3) {
 var openai2 = new OpenAI2({
   apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
   baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
-  timeout: 18e3,
+  timeout: 12e3,
   maxRetries: 0
 });
 var CHAT_MODELS = [
   "nvidia/nemotron-3-ultra-550b-a55b:free",
   "recursive/flint-v1.1:free",
   "openrouter/free",
+  "openai/gpt-4o-mini",
   "gpt-4.1-mini"
 ];
 var VISION_MODELS = [
@@ -1335,25 +1336,117 @@ var VISION_MODELS = [
   "google/gemma-4-31b-it:free",
   "google/gemma-4-26b-a4b-it:free",
   "particle-ai/particle-1:free",
+  "openai/gpt-4o-mini",
   "gpt-4.1-mini"
 ];
-var RETRYABLE_STATUS = /* @__PURE__ */ new Set([402, 404, 408, 409, 429, 500, 502, 503, 504]);
-var CHAT_TIME_BUDGET_MS = 45e3;
+var OPENROUTER_BUDGET_MS = 22e3;
+var KEYLESS_BUDGET_MS = 3e4;
+var MODEL_COOLDOWN_MS = 60 * 60 * 1e3;
+var freeModelsCooldownUntil = 0;
+var paidModelsCooldownUntil = 0;
+var KEYLESS_PROVIDERS = [
+  { name: "ovh-deepseek", url: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions", model: "DeepSeek-V4.1-Flash-1017" },
+  { name: "ovh-llama", url: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions", model: "Meta-Llama-3_3-70B-Instruct" },
+  { name: "flm", url: "https://flm.stonech.at/v1/chat/completions", model: "auto" },
+  { name: "apisfreellm", url: "https://api.apisfreellm.com/v1/chat/completions", model: "free-ai" },
+  { name: "apiaifree", url: "https://api.apiaifree.com/v1/chat/completions", model: "free" },
+  { name: "jarvisclaw", url: "https://api.jarvisclaw.ai/v1/chat/completions", model: "auto/free" },
+  { name: "kilo", url: "https://ai-gateway.kilo.ai/api/v1/chat/completions", model: "kilo-auto/free" },
+  { name: "pollinations", url: "https://text.pollinations.ai/openai", model: "openai" }
+];
+function isFreeOpenRouterModel(model) {
+  return model === "openrouter/free" || model.endsWith(":free");
+}
+function extractCompletionContent(data) {
+  const content = data?.choices?.[0]?.message?.content;
+  if (typeof content === "string") return content.trim();
+  if (Array.isArray(content)) {
+    return content.map((part) => typeof part === "string" ? part : String(part?.text || "")).join("").trim();
+  }
+  return "";
+}
+async function keylessChatCompletion(params, timeoutMs) {
+  const messages2 = params.messages;
+  if (messages2.some((message) => Array.isArray(message?.content))) {
+    throw new Error("Keyless fallback skipped for multimodal input");
+  }
+  const startedAt = Date.now();
+  let lastErr;
+  for (const provider of KEYLESS_PROVIDERS) {
+    const elapsed = Date.now() - startedAt;
+    if (elapsed > timeoutMs) break;
+    const perTryTimeout = Math.min(14e3, Math.max(5e3, timeoutMs - elapsed));
+    const body = {
+      model: provider.model,
+      messages: messages2,
+      max_tokens: params.max_completion_tokens ?? params.max_tokens ?? 400
+    };
+    if (params.temperature !== void 0) body.temperature = params.temperature;
+    try {
+      const res = await fetch(provider.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(perTryTimeout)
+      });
+      if (!res.ok) {
+        const detail = await res.text().catch(() => "");
+        const err = new Error(`${provider.name} ${res.status}: ${detail.slice(0, 160)}`);
+        err.status = res.status;
+        throw err;
+      }
+      const data = await res.json();
+      const content = extractCompletionContent(data);
+      if (!content) {
+        const err = new Error(`${provider.name} returned empty content`);
+        err.status = 503;
+        throw err;
+      }
+      if (data?.choices?.[0]?.message && typeof data.choices[0].message.content !== "string") {
+        data.choices[0].message.content = content;
+      }
+      return data;
+    } catch (err) {
+      lastErr = err;
+      console.warn(`[AI] keyless ${provider.name} failed (${err?.status ?? err?.name ?? "network"})`);
+    }
+  }
+  throw lastErr ?? new Error("All keyless AI providers failed");
+}
 async function chatCompletion(params, models = CHAT_MODELS) {
   const startedAt = Date.now();
   let lastErr;
   for (const model of models) {
-    if (Date.now() - startedAt > CHAT_TIME_BUDGET_MS) break;
+    const isFree = isFreeOpenRouterModel(model);
+    if (isFree && Date.now() < freeModelsCooldownUntil) continue;
+    if (!isFree && Date.now() < paidModelsCooldownUntil) continue;
+    if (Date.now() - startedAt > OPENROUTER_BUDGET_MS) break;
     try {
       const res = await openai2.chat.completions.create({ ...params, model });
-      const content = res.choices?.[0]?.message?.content?.trim();
+      const content = extractCompletionContent(res);
       if (content) return res;
       console.warn(`[AI] model ${model} returned empty content, trying next`);
     } catch (err) {
       lastErr = err;
       const status = err?.status;
+      const message = String(err?.message || err?.error?.message || "");
+      if (isFree && /free-models-per-day/i.test(message)) {
+        freeModelsCooldownUntil = Date.now() + MODEL_COOLDOWN_MS;
+      } else if (!isFree && status === 402) {
+        paidModelsCooldownUntil = Date.now() + MODEL_COOLDOWN_MS;
+      }
       console.warn(`[AI] model ${model} failed (${status ?? err?.code ?? err?.name ?? "network"})`);
-      if (status && !RETRYABLE_STATUS.has(status)) throw err;
+    }
+  }
+  const elapsed = Date.now() - startedAt;
+  const isVisionCall = params.messages.some((message) => Array.isArray(message?.content));
+  if (!isVisionCall && elapsed < 45e3) {
+    try {
+      const remaining = Math.min(KEYLESS_BUDGET_MS, 5e4 - elapsed);
+      return await keylessChatCompletion(params, remaining);
+    } catch (fallbackErr) {
+      console.warn("[AI] keyless fallback failed:", fallbackErr?.message || fallbackErr);
+      if (!lastErr) lastErr = fallbackErr;
     }
   }
   if (lastErr) throw lastErr;
