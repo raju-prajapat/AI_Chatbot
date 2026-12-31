@@ -879,9 +879,13 @@ function validateReply(raw, userText, history = []) {
   if (cleaned.length > 4e3) return cleaned.slice(0, 3990).trimEnd() + "\u2026";
   return cleaned;
 }
-var SELF_HARM_URGENT = /\b(?:i\s+(?:want|wanna|am\s+going|'m\s+going)\s+to\s+(?:kill|end)\s+(?:myself|my\s+life)|i\s+(?:want|wanna|really\s+want)\s+to\s+die|i\s+don'?t\s+want\s+to\s+(?:live|be\s+alive)|i\s+(?:am|'m)\s+going\s+to\s+commit\s+suicide|i\s+feel\s+suicidal|i(?:'m|\s+am)\s+suicidal|kill\s+myself|end\s+my\s+life|self[-\s]?harm\s+(?:myself|karna|kar\s+raha|kar\s+rahi)|mujhe\s+(?:marna|mar\s+jana)\s+(?:hai|chahta|chahti)|mujhe\s+(?:suicide|khudkhushi)|main\s+(?:suicide|khudkhushi|marna)\s+(?:kar|chahta|chahti|unga|ungi|raha|rahi)|(?:suicide|khudkhushi)\s+kar(?:na|ne|unga|ungi|raha|rahi)|khud\s*ko\s*maar\s+(?:na|na\s+hai|unga|ungi|dunga|dungi)|(?:jeena|jina)\s+nahi\s+chahta|(?:jeena|jina)\s+nahi\s+chahti)\b/i;
+var SELF_HARM_PATTERNS = [
+  /\b(?:i\s+(?:want|wanna|really\s+want)\s+to\s+(?:kill|end)\s+(?:myself|my\s+life|it\s+all)|i(?:'m|\s+am)\s+going\s+to\s+(?:kill|end)\s+(?:myself|my\s+life)|i(?:'m|\s+am)\s+(?:going\s+to\s+)?commit(?:ting)?\s+suicide|i\s+(?:want|wanna|really\s+want)\s+to\s+die|i\s+don'?t\s+want\s+to\s+(?:live|be\s+alive)|i\s+feel\s+suicidal|i(?:'m|\s+am)\s+suicidal|kill\s+myself|end\s+my\s+life)\b/i,
+  /\b(?:self[-\s]?harm\s+(?:myself|karna|kar\s+raha|kar\s+rahi)|commit\s+suicide)\b/i,
+  /\b(?:mujhe\s+(?:marna|mar\s+jana)\s+(?:hai|chahta|chahti)|mujhe\s+(?:marne|marna)\s+ka\s+mann|mujhe\s+(?:suicide|khudkhushi)|main\s+(?:suicide|khudkhushi)\s+(?:karna|karne|karunga|karungi|karu|karoon|kar\s+raha|kar\s+rahi|kar\s+rahi\s+hoon)|main\s+marna\s+(?:chahta|chahti)|(?:suicide|khudkhushi)\s+(?:karna|karne|karunga|karungi|karu|karoon|kar\s+raha|kar\s+rahi)|khud\s*ko\s+(?:maar|khatam)\s+(?:na|na\s+hai|unga|ungi|dunga|dungi|karunga|karungi|kar\s+dunga|kar\s+dungi|karne)|(?:jeena|jina)\s+nahi\s+chahta|(?:jeena|jina)\s+nahi\s+chahti|(?:jeene|jine)\s+ka\s+mann\s+nahi|mujhe\s+khatam\s+kar\s+do)\b/i
+];
 function isSelfHarmEmergency(text3) {
-  return SELF_HARM_URGENT.test(text3);
+  return SELF_HARM_PATTERNS.some((pattern) => pattern.test(text3));
 }
 function emergencyReply(lang) {
   if (lang === "hindi") {
