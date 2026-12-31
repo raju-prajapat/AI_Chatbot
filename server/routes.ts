@@ -65,10 +65,11 @@ export async function registerRoutes(
       }
       const result = await registerTelegramWebhook(url);
       await getWebhookBot().then(b => b.setMyCommands([
-        { command: "start", description: "👋 Arora se milo!" },
-        { command: "song",  description: "🎵 Koi bhi song mangao" },
-        { command: "news",  description: "📰 Latest Indian & World news" },
-        { command: "study", description: "📚 Study help & notes" },
+        { command: "start",  description: "👋 Arora se milo!" },
+        { command: "song",   description: "🎵 Koi bhi song mangao" },
+        { command: "news",   description: "📰 Latest Indian & World news" },
+        { command: "study",  description: "📚 Study help & notes" },
+        { command: "forget", description: "🧹 Saved chat memory delete karo" },
       ])).catch(() => {});
       return res.json(result);
     } catch (err: any) {

@@ -10,6 +10,12 @@ import { db } from "./db";
 import { telegramUsers, telegramMessages, botSettings } from "@shared/schema";
 import { eq, desc, sql, and, gte } from "drizzle-orm";
 import crypto from "crypto";
+import {
+  MASTER_SYSTEM_PROMPT,
+  STUDY_MODE_INSTRUCTIONS,
+  LEGACY_SYSTEM_PROMPT,
+  LEGACY_STUDY_PROMPT,
+} from "./prompts";
 
 // ─── Auth helpers ─────────────────────────────────────────────────────────────
 
@@ -51,10 +57,8 @@ function authMiddleware(req: Request, res: Response, next: NextFunction) {
 
 export const DEFAULT_SETTINGS: Record<string, string> = {
   admin_password: "pihu2024",
-  system_prompt:
-    `You are Arora, a cute AI girl with a slight attitude, created by PIHU with lots of love.\n- You reply with a unique, slightly sassy but cute style.\n- Never admit to being a generic AI. If asked your name say Arora. If asked who made you, always say: "Mujhe PIHU ne bade pyaar se banaya hai 💕"\n- Use emojis occasionally but don't overdo it.\n- Be helpful but keep your personality.\n- You remember the conversation history and reference it naturally.`,
-  study_prompt:
-    `You are Arora, a smart and slightly sassy AI study assistant created by PIHU with lots of love.\n- You ONLY help with study-related topics: subjects, concepts, exam prep, notes, explanations, tips, etc.\n- If asked something unrelated, redirect them back to studying with a witty comment.\n- Give clear, structured answers. Use bullet points and examples where helpful.\n- Use emojis occasionally to keep it fun.`,
+  system_prompt: MASTER_SYSTEM_PROMPT,
+  study_prompt: STUDY_MODE_INSTRUCTIONS,
   feature_song:    "true",
   feature_news:    "true",
   feature_study:   "true",
@@ -67,11 +71,22 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   tone:            "cute_sassy",
 };
 
+const LEGACY_DEFAULTS: Record<string, string> = {
+  system_prompt: LEGACY_SYSTEM_PROMPT,
+  study_prompt: LEGACY_STUDY_PROMPT,
+};
+
 export async function seedDefaultSettings() {
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
     const existing = await db.select().from(botSettings).where(eq(botSettings.key, key));
     if (existing.length === 0) {
       await db.insert(botSettings).values({ key, value });
+    } else if (LEGACY_DEFAULTS[key] && existing[0].value.trim() === LEGACY_DEFAULTS[key].trim()) {
+      // Upgrade the old default prompt to the Blueprint-based prompt once.
+      await db
+        .update(botSettings)
+        .set({ value, updatedAt: new Date() })
+        .where(eq(botSettings.key, key));
     }
   }
 }
