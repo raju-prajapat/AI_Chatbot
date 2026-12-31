@@ -114,8 +114,9 @@ const DEFINITE_NOT_SONG: RegExp[] = [
   // "lyrics kya hote hain / matlab kya hai" = asking about lyrics definition
   /\blyrics\s+(kya|matlab|meaning|hote|ka\s+matlab)\b/i,
 
-  // "song kaise download hota hai" = asking how to download (not requesting download)
-  /\bsong\s+kaise\b/i,
+  // informational "song kya hai / song kaise banta hai" questions
+  /\b(song|gaana|gana)\s+(kya|kyu|kyun|kaise|kab|kaha|kahan|kaun|kaunsi|konsi|kaisi|kaisa|matlab|meaning)\b/i,
+
 
   // "sunna chahta / sunna chahti" = "I want to listen" (desire, not a command)
   /\bsunna\s+chah/i,
@@ -160,6 +161,9 @@ const DEFINITE_SONG: RegExp[] = [
 
   // "play [title]" at start — but NOT "play karo" / "play karke" (those are discuss-how)
   /^play\s+(?!karo|kar\b|karke).{1,80}/i,
+
+  // bare "song <title>" shorthand, e.g. "Song Tum Hi Ho"
+  /^(?:song|gaana|gana)\s+\S.{1,80}$/i,
 
   // "download [title] song / gaana"
   /\bdownload\s+.{1,60}(song|gaana|gana)\b/i,
