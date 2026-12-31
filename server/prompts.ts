@@ -473,6 +473,8 @@ export function sanitizeModelOutput(raw: string | null | undefined): string {
   text = text.replace(/\*\*([^*\n]+)\*\*/g, "$1");
   text = text.replace(/__([^_\n]+)__/g, "$1");
   text = text.replace(/`([^`\n]+)`/g, "$1");
+  text = text.replace(/^(\s*)[-*]\s+/gm, "$1• ");
+  text = text.replace(/(^|[\s(])\*([A-Za-z\u0900-\u097F][^*\n]*?)\*([\s).,!?;:]|$)/gm, "$1$2$3");
   text = text.replace(/\n{3,}/g, "\n\n");
   text = text.trim();
   return text;

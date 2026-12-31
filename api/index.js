@@ -837,6 +837,8 @@ function sanitizeModelOutput(raw) {
   text3 = text3.replace(/\*\*([^*\n]+)\*\*/g, "$1");
   text3 = text3.replace(/__([^_\n]+)__/g, "$1");
   text3 = text3.replace(/`([^`\n]+)`/g, "$1");
+  text3 = text3.replace(/^(\s*)[-*]\s+/gm, "$1\u2022 ");
+  text3 = text3.replace(/(^|[\s(])\*([A-Za-z\u0900-\u097F][^*\n]*?)\*([\s).,!?;:]|$)/gm, "$1$2$3");
   text3 = text3.replace(/\n{3,}/g, "\n\n");
   text3 = text3.trim();
   return text3;
