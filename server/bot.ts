@@ -403,13 +403,13 @@ function pickSongArtist(info: any): string {
 
 export function extractSongQuery(userMessage: string): string {
   let query = userMessage.trim().replace(/^\/song(?:@\w+)?\s*/i, "");
-  const leading = /^(?:(?:please|plz|pls|mujhe|mujhey|muje|mera|meri|ek|koi|koyi|a|one|some|song|gaana|gana|music|track|audio|play|bhejo|bhej\s*do|bhej\s*de|send|sunao|suna\s*do|suna\s*de|download)\s+)/i;
+  const leading = /^(?:(?:please|plz|pls|mujhe|mujhey|muje|mera|meri|ek|koi|koyi|a|one|some|song|gaana|gana|music|track|audio|play|bhejo|bhej\s*do|bhej\s*de|bhej\s*dijiye|bhaij\s+(?:do|de|dijiye|dena)|send|sunao|suna\s*do|suna\s*dijiye|download)\s+)/i;
   for (let i = 0; i < 5; i++) {
     const next = query.replace(leading, "").trim();
     if (next === query) break;
     query = next;
   }
-  const trailing = /\s*(?:(?:bhejo|bhej\s*do|bhej\s*de|bhejdo|send(?:\s+me)?|send\s+karo|send\s+kar\s+do|sunao|suna\s*do|suna\s*de|suna\s*na|sunna\s+hai|sunna\s+chahta\s+hoon|sunna\s+chahti\s+hoon|play(?:\s+karo)?|bajao|baja\s*do|download(?:\s+karo|\s+kar\s+do)?|chahiye|dedo|de\s*do|laga\s*do|lagao|lagade|please|plz)[\s.!?]*)+$/i;
+  const trailing = /\s*(?:(?:bhejo|bhej\s*do|bhej\s*de|bhej\s*dijiye|bhejdo|bhaij\s+(?:do|de|dijiye|dena)|send(?:\s+me)?|send\s+karo|send\s+kar\s+do|sunao|suna\s*do|suna\s*de|suna\s*na|suna\s*dijiye|sunaiye|sunna\s+hai|sunna\s+chahta\s+hoon|sunna\s+chahti\s+hoon|play(?:\s+karo)?|bajao|baja\s*do|chala\s*do|download(?:\s+karo|\s+kar\s+do)?|chahiye|dedo|de\s*do|laga\s*do|lagao|lagade|please|plz)[\s.!?]*)+$/i;
   for (let i = 0; i < 3; i++) {
     const next = query
       .replace(trailing, "")

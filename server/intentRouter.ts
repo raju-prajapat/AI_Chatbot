@@ -139,25 +139,25 @@ const DEFINITE_NOT_SONG: RegExp[] = [
 
 const DEFINITE_SONG: RegExp[] = [
   // "[X] song bhejo" / "[X] gaana bhejo"  (music-target → send-verb)
-  /\b.{0,80}(song|gaana|gana|music)\s+(bhejo|bhej\s+do|bhej\s+de|de\s+do|send|play|sunao|suna\s+do|suna\s+de|bajao|baja\s+do|download\s+karo|download\s+kar)\b/i,
+  /\b.{0,80}(song|gaana|gana|music)\s+(bhejo|bhej\s*do|bhej\s*de|bhej\s*dijiye|bhaij(?:\s+(?:do|de|dijiye|dena))?|de\s*do|send|play|sunao|suna\s*do|suna\s*de|sunaiye|suna\s*dijiye|bajao|baja\s*do|chala\s*do|download\s+karo|download\s+kar)\b/i,
 
   // "bhejo / send [X] song / gaana"  (send-verb → … → music-target)
-  /\b(bhejo|bhej\s+do|bhej\s+de|send|sunao|suna\s+do|bajao|baja\s+do)\s+.{0,80}(song|gaana|gane|gana|music|track)\b/i,
+  /\b(bhejo|bhej\s*do|bhej\s*de|bhej\s*dijiye|bhaij(?:\s+(?:do|de|dijiye|dena))?|send|sunao|suna\s*do|suna\s*dijiye|sunaiye|bajao|baja\s*do|chala\s*do)\s+.{0,80}(song|gaana|gane|gana|music|track)\b/i,
 
   // "mujhe [X] song / gaana bhejo / sunao / de"
-  /\b(mujhe|mujhey|muje)\s+.{0,80}(song|gaana|gana)\s*(bhejo|bhej|send|sunao|suna\s+do|play|de\s+do|bhej\s+do|bhej\s+de|laga)\b/i,
+  /\b(mujhe|mujhey|muje)\s+.{0,80}(song|gaana|gana)\s*(bhejo|bhej|bhej\s*dijiye|bhaij|send|sunao|suna\s*do|suna\s*dijiye|sunaiye|play|de\s*do|laga)\b/i,
 
   // "koi [adj?] song / gaana bhejo / send"
-  /\b(koi|ek|koyi|1|ek|kuch)\s+.{0,40}(song|gaana|gana|music)\s+(bhejo|bhej\s+do|send|play|sunao|de\s+do)\b/i,
+  /\b(koi|ek|koyi|1|kuch)\s+.{0,40}(song|gaana|gana|music)\s+(bhejo|bhej\s*do|bhej\s*dijiye|bhaij(?:\s+(?:do|de|dijiye|dena))?|send|play|sunao|de\s*do)\b/i,
 
   // Direct "song bhejo" / "gaana bhejo" with nothing before (at sentence start)
-  /^(song|gaana|gana|music)\s+(bhejo|bhej\s+do|play|send|sunao|bajao)\b/i,
+  /^(song|gaana|gana|music)\s+(bhejo|bhej\s*do|bhej\s*dijiye|bhaij(?:\s+(?:do|de|dijiye|dena))?|play|send|sunao|bajao)\b/i,
 
   // "send me a song" / "send me song"
   /\bsend\s+(me\s+)?(a\s+)?(song|gaana|gana|music|audio)\b/i,
 
   // "[Artist] ka song / gaana bhejo / sunao"
-  /\b\S+\s+ka\s+(song|gaana|gana)\s+(bhejo|bhej|send|play|sunao|de\s+do)\b/i,
+  /\b\S+\s+ka\s+(song|gaana|gana)\s+(bhejo|bhej|bhej\s*dijiye|bhaij|send|play|sunao|de\s*do)\b/i,
 
   // "play [title]" at start — but NOT "play karo" / "play karke" (those are discuss-how)
   /^play\s+(?!karo|kar\b|karke).{1,80}/i,

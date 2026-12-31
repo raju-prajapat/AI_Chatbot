@@ -1247,19 +1247,19 @@ var DEFINITE_NOT_SONG = [
 ];
 var DEFINITE_SONG = [
   // "[X] song bhejo" / "[X] gaana bhejo"  (music-target → send-verb)
-  /\b.{0,80}(song|gaana|gana|music)\s+(bhejo|bhej\s+do|bhej\s+de|de\s+do|send|play|sunao|suna\s+do|suna\s+de|bajao|baja\s+do|download\s+karo|download\s+kar)\b/i,
+  /\b.{0,80}(song|gaana|gana|music)\s+(bhejo|bhej\s*do|bhej\s*de|bhej\s*dijiye|bhaij(?:\s+(?:do|de|dijiye|dena))?|de\s*do|send|play|sunao|suna\s*do|suna\s*de|sunaiye|suna\s*dijiye|bajao|baja\s*do|chala\s*do|download\s+karo|download\s+kar)\b/i,
   // "bhejo / send [X] song / gaana"  (send-verb → … → music-target)
-  /\b(bhejo|bhej\s+do|bhej\s+de|send|sunao|suna\s+do|bajao|baja\s+do)\s+.{0,80}(song|gaana|gane|gana|music|track)\b/i,
+  /\b(bhejo|bhej\s*do|bhej\s*de|bhej\s*dijiye|bhaij(?:\s+(?:do|de|dijiye|dena))?|send|sunao|suna\s*do|suna\s*dijiye|sunaiye|bajao|baja\s*do|chala\s*do)\s+.{0,80}(song|gaana|gane|gana|music|track)\b/i,
   // "mujhe [X] song / gaana bhejo / sunao / de"
-  /\b(mujhe|mujhey|muje)\s+.{0,80}(song|gaana|gana)\s*(bhejo|bhej|send|sunao|suna\s+do|play|de\s+do|bhej\s+do|bhej\s+de|laga)\b/i,
+  /\b(mujhe|mujhey|muje)\s+.{0,80}(song|gaana|gana)\s*(bhejo|bhej|bhej\s*dijiye|bhaij|send|sunao|suna\s*do|suna\s*dijiye|sunaiye|play|de\s*do|laga)\b/i,
   // "koi [adj?] song / gaana bhejo / send"
-  /\b(koi|ek|koyi|1|ek|kuch)\s+.{0,40}(song|gaana|gana|music)\s+(bhejo|bhej\s+do|send|play|sunao|de\s+do)\b/i,
+  /\b(koi|ek|koyi|1|kuch)\s+.{0,40}(song|gaana|gana|music)\s+(bhejo|bhej\s*do|bhej\s*dijiye|bhaij(?:\s+(?:do|de|dijiye|dena))?|send|play|sunao|de\s*do)\b/i,
   // Direct "song bhejo" / "gaana bhejo" with nothing before (at sentence start)
-  /^(song|gaana|gana|music)\s+(bhejo|bhej\s+do|play|send|sunao|bajao)\b/i,
+  /^(song|gaana|gana|music)\s+(bhejo|bhej\s*do|bhej\s*dijiye|bhaij(?:\s+(?:do|de|dijiye|dena))?|play|send|sunao|bajao)\b/i,
   // "send me a song" / "send me song"
   /\bsend\s+(me\s+)?(a\s+)?(song|gaana|gana|music|audio)\b/i,
   // "[Artist] ka song / gaana bhejo / sunao"
-  /\b\S+\s+ka\s+(song|gaana|gana)\s+(bhejo|bhej|send|play|sunao|de\s+do)\b/i,
+  /\b\S+\s+ka\s+(song|gaana|gana)\s+(bhejo|bhej|bhej\s*dijiye|bhaij|send|play|sunao|de\s*do)\b/i,
   // "play [title]" at start — but NOT "play karo" / "play karke" (those are discuss-how)
   /^play\s+(?!karo|kar\b|karke).{1,80}/i,
   // bare "song <title>" shorthand, e.g. "Song Tum Hi Ho"
@@ -1593,13 +1593,13 @@ function pickSongArtist(info) {
 }
 function extractSongQuery(userMessage) {
   let query = userMessage.trim().replace(/^\/song(?:@\w+)?\s*/i, "");
-  const leading = /^(?:(?:please|plz|pls|mujhe|mujhey|muje|mera|meri|ek|koi|koyi|a|one|some|song|gaana|gana|music|track|audio|play|bhejo|bhej\s*do|bhej\s*de|send|sunao|suna\s*do|suna\s*de|download)\s+)/i;
+  const leading = /^(?:(?:please|plz|pls|mujhe|mujhey|muje|mera|meri|ek|koi|koyi|a|one|some|song|gaana|gana|music|track|audio|play|bhejo|bhej\s*do|bhej\s*de|bhej\s*dijiye|bhaij\s+(?:do|de|dijiye|dena)|send|sunao|suna\s*do|suna\s*dijiye|download)\s+)/i;
   for (let i = 0; i < 5; i++) {
     const next = query.replace(leading, "").trim();
     if (next === query) break;
     query = next;
   }
-  const trailing = /\s*(?:(?:bhejo|bhej\s*do|bhej\s*de|bhejdo|send(?:\s+me)?|send\s+karo|send\s+kar\s+do|sunao|suna\s*do|suna\s*de|suna\s*na|sunna\s+hai|sunna\s+chahta\s+hoon|sunna\s+chahti\s+hoon|play(?:\s+karo)?|bajao|baja\s*do|download(?:\s+karo|\s+kar\s+do)?|chahiye|dedo|de\s*do|laga\s*do|lagao|lagade|please|plz)[\s.!?]*)+$/i;
+  const trailing = /\s*(?:(?:bhejo|bhej\s*do|bhej\s*de|bhej\s*dijiye|bhejdo|bhaij\s+(?:do|de|dijiye|dena)|send(?:\s+me)?|send\s+karo|send\s+kar\s+do|sunao|suna\s*do|suna\s*de|suna\s*na|suna\s*dijiye|sunaiye|sunna\s+hai|sunna\s+chahta\s+hoon|sunna\s+chahti\s+hoon|play(?:\s+karo)?|bajao|baja\s*do|chala\s*do|download(?:\s+karo|\s+kar\s+do)?|chahiye|dedo|de\s*do|laga\s*do|lagao|lagade|please|plz)[\s.!?]*)+$/i;
   for (let i = 0; i < 3; i++) {
     const next = query.replace(trailing, "").replace(/\s+(?:song|gaana|gana|music|track|audio)$/i, "").replace(/\s+(?:ka|ki|ke)\s+(?:koi|ek)$/i, "").trim();
     if (next === query) break;
